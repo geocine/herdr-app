@@ -1106,6 +1106,7 @@ impl AppWindow {
             match loaded {
                 Ok(p) => {
                     self.option_projection_dirty = true;
+                    crate::login::sync(p.start_core_at_login);
                     self.person = p;
                     let _ = std::fs::remove_file(file("settings.error"));
                 }
