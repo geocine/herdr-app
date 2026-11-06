@@ -426,6 +426,29 @@ pub struct Person {
     pub colors: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub layouts: serde_json::Value,
+    /// Where new tabs and splits start: the space's folder, or the focused terminal's.
+    #[serde(skip_serializing_if = "NewTerminalFolder::is_space")]
+    pub new_terminal_folder: NewTerminalFolder,
+    /// Folders whose subfolders the picker offers to open as spaces.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub project_roots: Vec<String>,
+}
+
+/// Where a new tab or split starts when no folder is given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NewTerminalFolder {
+    /// The space's folder (set with space.set-folder), so a space stays in its project.
+    #[default]
+    Space,
+    /// The focused terminal's current folder (upstream Herdr's behavior).
+    Focused,
+}
+
+impl NewTerminalFolder {
+    fn is_space(&self) -> bool {
+        *self == NewTerminalFolder::Space
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -491,6 +514,8 @@ impl Default for Person {
             theme: None,
             colors: BTreeMap::new(),
             layouts: serde_json::Value::Null,
+            new_terminal_folder: NewTerminalFolder::Space,
+            project_roots: Vec::new(),
         }
     }
 }
@@ -540,6 +565,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wsl: Option<String>,
     pub sounds: Sounds,
+    pub new_terminal_folder: NewTerminalFolder,
+    pub project_roots: Vec<String>,
 }
 
 /// Attention sounds: when an agent needs you, and when one finished while you
@@ -590,6 +617,8 @@ impl Default for Settings {
             option_as_alt: OptionAsAlt::Auto,
             wsl: crate::wsl::active().map(str::to_owned),
             sounds: Sounds::default(),
+            new_terminal_folder: NewTerminalFolder::Space,
+            project_roots: Vec::new(),
         }
     }
 }
@@ -636,6 +665,8 @@ impl Settings {
             minimum_contrast: person.minimum_contrast,
             option_as_alt: person.option_as_alt,
             wsl: d.wsl,
+            new_terminal_folder: person.new_terminal_folder,
+            project_roots: person.project_roots.clone(),
         }
     }
 }
