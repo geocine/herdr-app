@@ -1253,6 +1253,7 @@ export default class Settings extends View {
         cx.stop_propagation();
         cx.notify();
       })
+      // This fork sends no feedback, so it offers no Send feedback button.
       .child(div()
         .id("st-nav")
         .flex_none()
@@ -1262,9 +1263,7 @@ export default class Settings extends View {
         .border_r(1)
         .border_color(t.border)
         .overflow_y_scrollbar()
-        .child(nav.child(div().flex_1()).child(
-          this.button(t, "st-feedback", "Send feedback", () => { closeOverlay(props()?.overlay); run("app.feedback"); }).whitespace_nowrap(),
-        )))
+        .child(nav))
       .child(
         // A bar that always shows: the pages are taller than the dialog and
         // people should see that they scroll.
