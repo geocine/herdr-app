@@ -210,8 +210,15 @@ open. Other agent groups fold for the current session.
 
 Herdr also ships `terminals` ("Terminals", with tabs in the title bar and
 a space picker) and `win98` ("Herdr 98", a desktop in the `win98` mod).
-Add a layout by writing a new file. The Files panel supports Windows folder paths with spaces,
-parentheses and apostrophes, and preserves Unicode file and folder names
+This fork also ships `geocine` and opens it by default (a first start, and
+once for an install that was on `main`; `shared("geocine.default")` records
+that): Herdr's earlier window (`spaces`, `agents`, `workspace-chrome`) in the
+`geocine-dark` / `geocine-light` themes, with the `geocine` mod drawing the tab
+bar and the side panel's Files, Changes and Graph
+(`{ "mod": "geocine", "props": { "view": "tabs" | "files" | "changes" | "graph" } }`;
+`view: "full"` is full mode, an overlay with list and detail side by side).
+`mods/geocine/DESIGN.md` describes its parts.
+Add a layout by writing a new file. The Files panel supports Windows folder paths with spaces,parentheses and apostrophes, and preserves Unicode file and folder names
 (including Chinese). Directory links expand as folders; their contents load
 only when expanded. For either panel, put `bare` in the layout block's
 `content.props`. For example,
