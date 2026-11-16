@@ -1000,8 +1000,10 @@ export default class Settings extends View {
       .when(Boolean(this.machineError), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.machineError)))
       .when(Boolean(this.machineNotice), (el) => el.child(div().text_size(12).text_color(t.ansi2).child(this.machineNotice)))
       .child(h_flex().child(this.button(t, "st-m-add", "Add a machine", () => run("mod.open", { name: "machine-add" }))));
-    return this.group(t, "Machines", [...rows, footer], "Your computers, reached over ssh. Their terminals keep running when you disconnect.");
-  }
+    // geocine: the sidebar's Add machine button is a choice, off by default.
+    const sidebar = this.row(t, "Add machine in the sidebar", "A button under Settings in the sidebar. Off by default; this page always has it.",
+      this.toggle(t, "st-m-sidebar", shared("sidebar.add_machine") === true, (_e, cx) => { setShared("sidebar.add_machine", shared("sidebar.add_machine") !== true); cx.notify(); }));
+    return this.group(t, "Machines", [...rows, footer, sidebar], "Your computers, reached over ssh. Their terminals keep running when you disconnect.");  }
 
   // Alerts ---------------------------------------------------------------
 
