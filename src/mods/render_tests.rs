@@ -576,7 +576,8 @@ fn describe_with_values(
     let policy = Policy::new()
         .with_storage_path(staged.0.join(format!("store-{}.json", NEXT_STORE.fetch_add(1, Ordering::Relaxed))))
         .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
-        .with_host_module(module(values, calls.clone()))?;
+        .with_host_module(module(values, calls.clone()))?
+        .with_host_module(crate::fork_native::module())?; // HERDR FORK: "geocine"
     let runtime = ShellRuntime::new_isolated()?;
     let root = setup.map(|s| staged.wrapper(entry, s)).unwrap_or_else(|| staged.0.join(entry));
     let window = cx.add_window(|_, _| Empty);
@@ -1434,7 +1435,7 @@ fn settings_sections_and_updates(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn updates_show_where_each_build_sits(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
+    cx.update(herdr_shell::init);
     let staged = Staged::new();
     let show = |cx: &mut TestAppContext, app: Value, core: Value| {
         let mut p = props();
@@ -1480,7 +1481,7 @@ fn element<'a>(tree: &'a str, id: &str) -> &'a str {
 
 #[gpui::test]
 fn updates_show_this_forks_release_and_upstream(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
+    cx.update(herdr_shell::init);
     let staged = Staged::new();
     let show = |cx: &mut TestAppContext, fork: Value, setup: Option<&str>| {
         let mut p = props();
@@ -1539,7 +1540,7 @@ fn updates_show_this_forks_release_and_upstream(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn look_turns_the_files_and_changes_panels_on_and_off(cx: &mut TestAppContext) {
-    cx.update(gpui_shell::init);
+    cx.update(herdr_shell::init);
     let staged = Staged::new();
     let mut p = props();
     p["section"] = json!("look");
