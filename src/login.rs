@@ -13,9 +13,17 @@ const NAME: &str = "Herdr Core";
 /// where Herdr finds one) if it isn't running. Exit code: the core's answer.
 pub fn start_core() -> i32 {
     let configured = crate::settings::load_person().ok().and_then(|p| p.core);
-    let Some(bin) = crate::core_bin::find(configured.as_deref()) else {
-        eprintln!("herdr-app: no herdr-core found");
-        return 1;
+    let bin = match crate::core_bin::find(configured.as_deref()) {
+        Ok(Some(bin)) => bin,
+        Ok(None) => {
+            eprintln!("herdr-app: no herdr-core found");
+            return 1;
+        }
+        // A WSL core that can't be reached says why.
+        Err(e) => {
+            eprintln!("herdr-app: {e}");
+            return 1;
+        }
     };
     match crate::spawn::command(bin).args(["server", "start"]).status() {
         Ok(status) => status.code().unwrap_or(1),

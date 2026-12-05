@@ -1493,7 +1493,7 @@ fn updates_show_this_forks_release_and_upstream(cx: &mut TestAppContext) {
     let base = || json!({"repo":"geocine/herdr-app", "repo_url":"https://github.com/geocine/herdr-app/tree/geocine", "install":crate::fork_update::INSTALL, "checking":false, "checked":null, "error":null, "release":null, "upstream":null});
     // Never checked: where it comes from, the button, both toggles (release on, upstream off).
     let tree = show(cx, base(), None);
-    for text in ["THIS FORK", "TELL ME IN THE CORNER", "From geocine/herdr-app", "st-fork-repo", "Check for updates", "Not checked yet.", "st-fork-check", "New fork release", "Fork behind upstream"] {
+    for text in ["This fork", "Tell me in the corner", "From geocine/herdr-app", "st-fork-repo", "Check for updates", "Not checked yet.", "st-fork-check", "New fork release", "Fork behind upstream"] {
         assert!(tree.contains(text), "missing {text:?}: {tree}");
     }
     assert!(!tree.contains("Latest release") && !tree.contains("st-fork-install"), "{tree}");
@@ -1535,7 +1535,7 @@ fn updates_show_this_forks_release_and_upstream(cx: &mut TestAppContext) {
     assert!(element(&tree, "st-fork-notice-upstream").contains("justify_end"), "{tree}");
     // A build without the fork's checks (upstream): no fork section.
     let tree = show(cx, Value::Null, None);
-    assert!(!tree.contains("THIS FORK") && !tree.contains("st-fork-check"), "{tree}");
+    assert!(!tree.contains("This fork") && !tree.contains("st-fork-check"), "{tree}");
 }
 
 #[gpui::test]
@@ -1546,7 +1546,7 @@ fn look_turns_the_files_and_changes_panels_on_and_off(cx: &mut TestAppContext) {
     p["section"] = json!("look");
     // Nothing picked yet (the welcome skipped): both on, as the tab bar shows them.
     let tree = describe(cx, &staged, "frame/settings", true, p.clone(), updates("current", "current"), None).unwrap();
-    for text in ["PANELS", "Files", "Changes", "What your agents changed"] {
+    for text in ["Panels", "Files", "Changes", "What your agents changed"] {
         assert!(tree.contains(text), "missing {text:?}: {tree}");
     }
     assert!(element(&tree, "st-panel-files").contains("justify_end"), "{tree}");

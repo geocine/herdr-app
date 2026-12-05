@@ -47,6 +47,9 @@ export function pickFolder(options?: { prompt?: string }): Promise<string | null
  *  `prompt`: the confirm button's text (default "Open"). `multiple`: allow several files
  *  (default false). */
 export function pickFiles(options?: { prompt?: string; multiple?: boolean }): Promise<string[] | null>;
+/** The folders directly inside a folder on this machine (`~` is the home folder), hidden ones
+ *  left out, sorted by name. For `project_roots` in settings.json. */
+export function subfolders(path: string): string[];
 
 /** Plays "done" or "blocked" (the attention sounds, or the files settings.json names), or an MP3
  *  file (absolute, or relative to ~/.config/herdr-app). */
@@ -381,50 +384,87 @@ export function themes(): { name: string; light: boolean; colors: Record<string,
 /** The font families on this machine, by name. */
 export function fonts(): string[];
 
+/** Where a build sits against upstream. `sha`: its commit; `fork`: the fork's name (its branch),
+ *  null for upstream itself; `ahead`: commits on top of upstream; `tag`: the release tag on its
+ *  commit; `upstream_version`, `upstream_sha`: the upstream commit it's based on; `behind`:
+ *  commits upstream had after that, when it was built. */
+export type UpdateBuild = {
+  sha: string | null;
+  fork: string | null;
+  ahead: number | null;
+  tag: string | null;
+  upstream_version: string | null;
+  upstream_sha: string | null;
+  behind: number | null;
+};
+
 /** Herdr's and herdr-core's versions and what's waiting. `app.updates`: false for a build from
  *  source (it never updates). `core.managed`: the package manager that owns the core (homebrew,
  *  nix, mise), which the app never updates. `checked`: unix seconds of the last successful
  *  check; null before success or after a failed check.
  *  `checks`: anything is checked at all (not in a build from source); `checking`: looking now
- *  (`app.check_updates` starts a look). */
+ *  (`app.check_updates` starts a look). `build`: where each sits against upstream, from git when
+ *  it was built (null without git, or from a core that doesn't say; any field may be null). */
 export function updates(): {
-  app: { version: string; ready: string | null; updates: boolean };
+  app: { version: string; build: UpdateBuild | null; ready: string | null; updates: boolean };
   notes: { version: string; date: string; items: { headline: string; detail: string; fixed: boolean; media: { path: string; width: number; height: number }[] }[]; spotlight: boolean }[];
-  core: { version: string | null; managed: string | null; ready: string | null; updating: boolean; error: string | null };
+  core: { version: string | null; managed: string | null; build: UpdateBuild | null; ready: string | null; updating: boolean; error: string | null };
   checked: number | null;
   checks: boolean;
   checking: boolean;
+  /** This fork's own checks (settings.json `fork_updates`): the latest fork release and
+   *  upstream commits since each build's base, from GitHub. `checked`: unix seconds of the
+   *  last check (null before one); `error`: why it failed, in words. `release.newer`: null
+   *  when it can't tell (`note` says why). `upstream.app` / `core`: null when that build
+   *  doesn't say its base. `install`: the line that installs the latest release. */
+  fork?: {
+    repo: string;
+    repo_url: string;
+    install: string;
+    checking: boolean;
+    checked: number | null;
+    error: string | null;
+    release: { tag: string; url: string; newer: boolean | null; note: string | null; checked: number } | null;
+    upstream: {
+      app: UpdateBehind | null;
+      core: UpdateBehind | null;
+      note: string | null;
+      checked: number;
+    } | null;
+  };
 };
+
+/** Upstream commits on master since a build's base, and GitHub's page of them. */
+export type UpdateBehind = { base: string; commits: number; url: string };
 
 /** Record only spotlight versions actually shown expanded, never collapsed headlines. */
 export function presentUpdateNotes(versions: string[]): null;
 
-/** Anonymous usage data (one report per day, never terminal content). `enabled`: collecting now;
- *  `setting`: settings.json's `telemetry`; `off_because`: an env var that turns it off for this run
- *  (DO_NOT_TRACK, HERDR_TELEMETRY, CI); `sends`: false for a build from source (it never sends).
- *  `draft`: today's report so far; `queued`: finished days waiting to go, exactly as they'll be
- *  sent; `last_sent`: the last one the server took (`at`: unix seconds). Null until it starts. */
+/** Anonymous usage data: always off in this build. Nothing is collected, kept or sent, whatever
+ *  settings.json's `telemetry` says, so `enabled`, `setting` and `sends` are always false, there is
+ *  no `endpoint` or `draft`, `queued` is empty and nothing was ever `last_sent`. */
 export function telemetry(): {
-  enabled: boolean;
-  setting: boolean;
+  enabled: false;
+  setting: false;
   off_because: string | null;
-  sends: boolean;
-  endpoint: string;
-  draft: Record<string, unknown> | null;
+  sends: false;
+  endpoint: null;
+  draft: null;
   queued: Record<string, unknown>[];
-  last_sent: { at: number; report: Record<string, unknown> } | null;
+  last_sent: null;
 } | null;
 
-/** The explicit feedback draft. Sending is restricted to the app-owned feedback frame. */
+/** Feedback is not supported in this forked build: nothing is ever sent. The draft is local only and `available` is always false. */
 export function feedbackPreview(message: string, email: string, images?: number): { body: import("gpui-kit").HostValue; available: boolean };
-/** The clipboard's image, kept for the form (`path` for `image()`); null when it holds none. Frame-only. */
+/** Feedback is not supported in this forked build: always `{ error }` (or null). Frame-only. */
 export function feedbackPasteImage(): { path: string } | { error: string } | null;
-/** Picks image files (at most 3), each kept like a pasted one. Frame-only. */
+/** Feedback is not supported in this forked build: each pick is `{ error }`. Frame-only. */
 export function feedbackPickImages(): Promise<({ path: string } | { error: string })[]>;
-/** Attaches dropped image paths (at most 3), using the picker's conversion and limits. Frame-only. */
+/** Feedback is not supported in this forked build: each path is `{ error }`. Frame-only. */
 export function feedbackAttachImages(paths: string[]): ({ path: string } | { error: string })[];
-/** Drops the form's kept screenshots. Frame-only. */
+/** Deletes screenshots an earlier build kept for its feedback form. Frame-only. */
 export function feedbackClearImages(): null;
+/** Sends nothing: always resolves with "Feedback is not supported in this forked build." Frame-only. */
 export function sendFeedback(body: import("gpui-kit").HostValue, images?: string[]): Promise<string | null>;
 
 /** What the app runs with: the shown layout's look (theme name, fonts, sizes, terminal
