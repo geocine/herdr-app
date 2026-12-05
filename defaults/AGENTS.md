@@ -168,7 +168,9 @@ the highlighted line shows where it will land.
   records the starter as `parent` (see `terminals()`). Parent addresses use
   the app's machine names, or a bare ID for this computer, when they can be
   mapped; otherwise they stay as the core reported them. They belong to their
-  parent's tab without a pane; the default sidebar shows them,
+  parent's tab without a pane; the default sidebar shows them (in the Geocine
+  layout's `agents` mod, hovering one shows an x that ends it with
+  `terminal.kill`),
   `terminal.peek` opens one, `terminal.keep` gives one a pane.
   When the shown space is on another machine, the peek's Keep button uses the
   nearest ancestor's space on the terminal's machine, or the first space there

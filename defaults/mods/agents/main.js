@@ -240,8 +240,31 @@ export default class Agents extends View {
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
       .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
-      .when(this.hovered === k.address, (el) => el.child(this.addr(t, k.address)))
+      .when(this.hovered === k.address, (el) => el.child(this.addr(t, k.address)).child(this.kill(t, k.address)))
       .child(this.status(t, { status: st }, compact));
+  }
+
+  // HERDR FORK: a hovered sub-agent's x ends it (and its own sub-agents).
+  kill(t, address) {
+    return div()
+      .id(`kill-${address}`)
+      .flex_none()
+      .p(2)
+      .mr(2)
+      .rounded(4)
+      .text_color(t.dim)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.blocked))
+      .tooltip("End this sub-agent")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        run("terminal.kill", { terminal: address });
+        // The row goes away from under the pointer, and no hover-out comes.
+        this.hovered = null;
+        cx.notify();
+      })
+      .child(svg("mods/workspace-chrome/x.svg").size(12));
   }
 
   // compact: a ! for blocked where a header already says "Needs you".
