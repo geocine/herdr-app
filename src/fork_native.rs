@@ -46,6 +46,15 @@ pub fn module() -> HostModule {
             let rels = strings(a.get(1));
             Ok(off_thread(move || Ok(kinds(Path::new(&root), &rels))))
         })
+        .async_function("blame", |a| {
+            let cwd = a.get(0).map(from_host).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            let name = a.get(1).map(from_host).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            Ok(off_thread(move || blame(Path::new(&cwd), &name)))
+        })
+        .async_function("readText", |a| {
+            let path = a.get(0).map(from_host).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            Ok(off_thread(move || Ok(read_text(Path::new(&path)))))
+        })
         .async_function("copyFile", |a| {
             let src = a.get(0).map(from_host).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
             let dir = a.get(1).map(from_host).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
@@ -74,6 +83,48 @@ fn off_thread(
         let v = rx.recv().await.map_err(|_| HostError::new("the disk read was lost"))?.map_err(HostError::new)?;
         Ok(to_host(&v))
     }
+}
+
+/// What readTextFile reads at most; past it the mod probes the file's head instead.
+const READ_MAX: u64 = 1024 * 1024;
+
+/// A text file as the preview shows it, worked out here rather than in the script: QuickJS
+/// took ~17 ms of a 500 KB open on the UI thread for the NUL check, the CRLF regex and the
+/// line count. -> `{missing}`, `{fallback}` (not UTF-8, too big, unreadable: the mod probes
+/// it), `{binary}`, or `{text, raw?, crlf, bom, lines}`; `raw` (the bytes as on disk, which
+/// a save must still find) only when it differs from `text`.
+fn read_text(path: &Path) -> Value {
+    let bytes = match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return json!({ "missing": true }),
+        Ok(m) if m.is_file() && m.len() <= READ_MAX => match std::fs::read(path) {
+            Ok(b) => b,
+            Err(_) => return json!({ "fallback": true }),
+        },
+        _ => return json!({ "fallback": true }),
+    };
+    let Ok(raw) = String::from_utf8(bytes) else { return json!({ "fallback": true }) };
+    text_doc(raw)
+}
+
+fn text_doc(raw: String) -> Value {
+    if raw.contains('\0') {
+        return json!({ "binary": true });
+    }
+    let bom = raw.starts_with('\u{feff}');
+    let crlf = raw.contains("\r\n");
+    let body = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    // Windows (\r\n) and old Mac (\r) line ends: one row each.
+    let text = if body.contains('\r') { body.replace("\r\n", "\n").replace('\r', "\n") } else { body.to_owned() };
+    let lines = 1 + memchr_count(text.as_bytes());
+    if text.len() == raw.len() {
+        json!({ "text": text, "crlf": crlf, "bom": bom, "lines": lines })
+    } else {
+        json!({ "text": text, "raw": raw, "crlf": crlf, "bom": bom, "lines": lines })
+    }
+}
+
+fn memchr_count(b: &[u8]) -> usize {
+    b.iter().filter(|&&c| c == b'\n').count()
 }
 
 /// A link (symlink or junction) to a folder is a folder; a dangling one is a file.
@@ -209,9 +260,138 @@ fn copy_file(src: &Path, dir: &Path, max: u64) -> Result<Value, String> {
     Ok(json!({ "copied": true, "size": size, "missing": false }))
 }
 
+/// The read-only git the mod runs (lib/git.js READ): no locks, no index refresh, plain output.
+const GIT_READ: &[&str] = &[
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "diff.autoRefreshIndex=false",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "color.ui=false",
+];
+
+fn git_out(cwd: &Path, args: &[&str]) -> Result<Option<String>, String> {
+    let out = crate::spawn::command("git")
+        .args(GIT_READ)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Cannot start git: {e}"))?;
+    Ok(out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned()))
+}
+
+/// Who last changed each line of `name` (in folder `cwd`), as it is on disk: git blame read
+/// and parsed here, so its output (a megabyte for a long file) never reaches the script.
+/// null when git can't say (not committed, not a repo); an error when git can't start.
+fn blame(cwd: &Path, name: &str) -> Result<Value, String> {
+    static USER: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
+    let Some(out) = git_out(cwd, &["blame", "--porcelain", "--", name])? else { return Ok(Value::Null) };
+    let user = {
+        let mut u = USER.lock().unwrap_or_else(|p| p.into_inner());
+        match u.as_ref() {
+            Some((dir, name)) if dir == cwd => name.clone(),
+            _ => {
+                let name = git_out(cwd, &["config", "user.name"]).ok().flatten().unwrap_or_default().trim().to_owned();
+                *u = Some((cwd.to_path_buf(), name.clone()));
+                name
+            }
+        }
+    };
+    Ok(parse_blame(&out, &user))
+}
+
+/// `git blame --porcelain` -> { rows: [commit index per row, -1 none], commits: [{ hash,
+/// author, time (ms), summary, mine, uncommitted }] }, as lib/preview/blame.js's parse.
+fn parse_blame(out: &str, user: &str) -> Value {
+    struct Commit<'a> {
+        hash: &'a str,
+        author: &'a str,
+        time: u64,
+        summary: &'a str,
+        uncommitted: bool,
+    }
+    let mut commits: Vec<Commit> = Vec::new();
+    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut rows: Vec<i64> = Vec::new();
+    let (mut cur, mut row): (Option<usize>, usize) = (None, 0);
+    for line in out.split('\n') {
+        if line.starts_with('\t') {
+            if let Some(c) = cur {
+                if rows.len() <= row {
+                    rows.resize(row + 1, -1);
+                }
+                rows[row] = c as i64;
+            }
+            continue;
+        }
+        let head = line.get(..40).filter(|h| line.as_bytes().get(40) == Some(&b' ') && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if let Some(head) = head {
+            let c = *index.entry(head).or_insert_with(|| {
+                commits.push(Commit { hash: head, author: "", time: 0, summary: "", uncommitted: head.bytes().all(|b| b == b'0') });
+                commits.len() - 1
+            });
+            cur = Some(c);
+            // "<hash> <orig> <final> [<n>]": final is the 1-based line in the file.
+            row = line[41..].split(' ').nth(1).and_then(|n| n.parse::<usize>().ok()).unwrap_or(1).saturating_sub(1);
+            continue;
+        }
+        let Some(c) = cur.map(|c| &mut commits[c]) else { continue };
+        if let Some(a) = line.strip_prefix("author ") {
+            c.author = a;
+        } else if let Some(t) = line.strip_prefix("author-time ") {
+            c.time = t.trim().parse::<u64>().unwrap_or(0) * 1000;
+        } else if let Some(s) = line.strip_prefix("summary ") {
+            c.summary = s;
+        }
+    }
+    let commits: Vec<Value> = commits
+        .iter()
+        .map(|c| {
+            let mine = c.uncommitted || (!user.is_empty() && c.author == user);
+            json!({ "hash": c.hash, "author": c.author, "time": c.time, "summary": c.summary, "mine": mine, "uncommitted": c.uncommitted })
+        })
+        .collect();
+    json!({ "rows": rows, "commits": commits })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_docs_normalize_line_ends_and_keep_the_disk_bytes() {
+        let plain = text_doc("a\nb\n".into());
+        assert_eq!(plain["text"], "a\nb\n");
+        assert_eq!(plain["lines"], 3);
+        assert!(plain.get("raw").is_none(), "raw is sent only when it differs");
+        let win = text_doc("\u{feff}a\r\nb\rc".into());
+        assert_eq!(win["text"], "a\nb\nc");
+        assert_eq!(win["raw"], "\u{feff}a\r\nb\rc");
+        assert_eq!((win["crlf"].as_bool(), win["bom"].as_bool(), win["lines"].as_u64()), (Some(true), Some(true), Some(3)));
+        assert_eq!(text_doc("a\0b".into()), json!({ "binary": true }));
+        assert_eq!(read_text(Path::new("Z:/surely/not/here.txt")), json!({ "missing": true }));
+    }
+
+    #[test]
+    fn blame_rows_point_at_their_commits() {
+        let a = "a".repeat(40);
+        let z = "0".repeat(40);
+        let out = format!(
+            "{a} 1 1 2\nauthor Ann\nauthor-time 1700000000\nsummary fix: it\nfilename x\n\tline one\n\
+             {a} 2 2\n\tline two\n\
+             {z} 3 3 1\nauthor Not Committed Yet\nauthor-time 0\nsummary Version of x\n\tline three\n"
+        );
+        let v = parse_blame(&out, "Ann");
+        assert_eq!(v["rows"], json!([0, 0, 1]));
+        assert_eq!(v["commits"][0], json!({ "hash": a, "author": "Ann", "time": 1_700_000_000_000u64, "summary": "fix: it", "mine": true, "uncommitted": false }));
+        assert_eq!(v["commits"][1]["uncommitted"], true);
+        assert_eq!(parse_blame(&out, "Bob")["commits"][0]["mine"], false);
+        assert_eq!(parse_blame("", "")["rows"], json!([]));
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("herdr-fork-native-{name}-{}", std::process::id()));

@@ -92,6 +92,11 @@ enum Record {
         // HERDR: presentation overrides stay with the retained script editor.
         font_family: Option<String>,
         font_size: Option<f32>,
+        // HERDR FORK: the change marks (gutter strip, scrollbar ruler), once a mod sets any.
+        marks: Option<(
+            gpui_base::input::GutterDecorationCollection,
+            gpui_base::input::OverviewRulerDecorationCollection,
+        )>,
         application: Option<Rc<ApplicationGeneration>>,
         subscriptions: Vec<Subscription>,
     },
@@ -200,6 +205,8 @@ pub(crate) struct EditorOptions {
     pub syntax: HashMap<String, String>,
     pub font_family: Option<String>,
     pub font_size: Option<f32>,
+    /// HERDR FORK: empty rows past the last line; unset is half the viewport.
+    pub scroll_beyond_last_line: Option<usize>,
 }
 
 impl Default for EditorOptions {
@@ -216,6 +223,7 @@ impl Default for EditorOptions {
             syntax: HashMap::new(),
             font_family: None,
             font_size: None,
+            scroll_beyond_last_line: None,
         }
     }
 }
@@ -481,6 +489,7 @@ impl EntityStore {
                 .line_number(options.line_numbers)
                 .folding(options.folding)
                 .soft_wrap(options.soft_wrap)
+                .scroll_beyond_last_line(options.scroll_beyond_last_line)
                 .tab_size(tab);
             state.set_readonly(options.readonly, cx);
             state.set_editor_style(style);
@@ -499,6 +508,7 @@ impl EntityStore {
             state,
             font_family: options.font_family,
             font_size: options.font_size,
+            marks: None,
             application,
             subscriptions: Vec::new(),
         })
@@ -521,6 +531,49 @@ impl EntityStore {
                 ..
             }) => (font_family.clone(), *font_size),
             _ => (None, None),
+        }
+    }
+
+    // HERDR FORK: a live editor's font changes in place (zoom): the element reads it on its
+    // next render and only re-wraps; text, colors, caret and scroll stay.
+    pub(crate) fn set_editor_font(
+        &mut self,
+        handle: EntityHandle,
+        family: Option<Option<String>>,
+        size: Option<Option<f32>>,
+    ) -> bool {
+        match self.record_mut(handle) {
+            Some(Record::Editor { font_family, font_size, .. }) => {
+                if let Some(family) = family {
+                    *font_family = family;
+                }
+                if let Some(size) = size {
+                    *font_size = size;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // HERDR FORK: an editor's change-mark collections, made on first use.
+    pub(crate) fn editor_marks(
+        &self,
+        handle: EntityHandle,
+    ) -> Option<(gpui_base::input::GutterDecorationCollection, gpui_base::input::OverviewRulerDecorationCollection)> {
+        match self.record(handle) {
+            Some(Record::Editor { marks, .. }) => marks.clone(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_editor_marks(
+        &mut self,
+        handle: EntityHandle,
+        made: (gpui_base::input::GutterDecorationCollection, gpui_base::input::OverviewRulerDecorationCollection),
+    ) {
+        if let Some(Record::Editor { marks, .. }) = self.record_mut(handle) {
+            *marks = Some(made);
         }
     }
 

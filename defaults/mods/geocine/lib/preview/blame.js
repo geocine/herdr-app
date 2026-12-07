@@ -2,6 +2,7 @@
 // shows it) and, in full mode, a blame column. It runs in the background after the file is on
 // screen and never holds the view up; one `git blame --porcelain` per file version.
 import { gitRead } from "../git.js";
+import * as native from "geocine";   // this fork's native blame (src/fork_native.rs)
 
 const ZERO = /^0{40}$/;
 /** Files longer than this aren't blamed (git takes seconds, the notes would be little help). */
@@ -23,6 +24,14 @@ async function userName(cwd, on) {
  * -> null (not committed / not in a repo / failed) | { rows: Int32Array (row -> commit index, -1 none), commits: [{ hash, author, time, summary, mine, uncommitted }] }
  */
 export async function blame(cwd, name, on) {
+  // Here: git runs and its output (a megabyte for a long file) is read natively, on a thread
+  // of its own, so the window never parses it. Another machine: git through exec, read here.
+  if (!on && typeof native.blame === "function") {
+    try {
+      const b = await native.blame(cwd, name);
+      return b ? { rows: Int32Array.from(b.rows), commits: b.commits } : null;
+    } catch { /* git couldn't start natively: try the mod's way */ }
+  }
   const [r, user] = await Promise.all([
     gitRead(["blame", "--porcelain", "--", name], cwd, { on, timeout: 60000 }).catch(() => null),
     userName(cwd, on),
@@ -87,6 +96,9 @@ export function note(c, now = Date.now()) {
   const who = c.mine ? "You" : c.author || "Unknown";
   return `${who}, ${age(c.time, now)}${c.summary ? ` • ${c.summary}` : ""}`;
 }
+
+/** One note per commit, for set_line_hints_by(b.rows, notes). */
+export function notes(b, now = Date.now()) { return b.commits.map((c) => note(c, now)); }
 
 /** One note per row (the editor's line hints); notes are shared per commit. */
 export function hints(b, now = Date.now()) {

@@ -6,7 +6,7 @@
 // the app's folder.
 // Adapted from bohumil/herdr-file-preview `source.js` and `commits.js` (MIT). See NOTICE.md.
 import { exec, readTextFile, appHome, window } from "herdr";
-import { copyFile } from "geocine";   // this fork's native copy (src/fork_native.rs)
+import * as native from "geocine";   // this fork's native copy and read (src/fork_native.rs)
 import * as fs from "fs/promises";
 import { gitRead } from "../git.js";
 import { slash, dirName, baseName } from "../where.js";
@@ -108,15 +108,36 @@ export function classify(path, text, cut, size) {
   if (text.includes("\0")) return { kind: "binary", message: "Binary file · no preview", size };
   // The text exactly as read: what a save must still find on disk; its line ends and BOM come back on save.
   const raw = text, crlf = text.includes("\r\n"), bom = text.charCodeAt(0) === 0xfeff;
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  if (text.includes("\r")) text = text.replace(/\r\n?/g, "\n");   // Windows line ends: one row each
+  return finish(path, { text, raw, crlf, bom }, cut, size);
+}
+
+/** Cuts text past LIMIT (at a line end when one is near) and names its kind. */
+function finish(path, { text, raw, crlf, bom, lines }, cut, size) {
   let truncated = cut;
   if (text.length > LIMIT) {
     const nl = text.lastIndexOf("\n", LIMIT);
     text = text.slice(0, nl > LIMIT / 2 ? nl : LIMIT);
     truncated = true;
+    lines = undefined;
   }
-  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-  if (text.includes("\r")) text = text.replace(/\r\n?/g, "\n");   // Windows line ends: one row each
-  return { kind: isMarkdown(path) ? "markdown" : "text", text, truncated, size, raw, crlf, bom };
+  return { kind: isMarkdown(path) ? "markdown" : "text", text, truncated, size, raw, crlf, bom, lines };
+}
+
+/**
+ * This computer's file through the fork's native read: the NUL check, line ends and line count
+ * done off the UI thread (in QuickJS they took ~17 ms of a 500 KB open). Undefined when it
+ * can't say (not UTF-8, too big, an older app): readDoc's usual path takes over.
+ */
+async function readNative(abs) {
+  if (typeof native.readText !== "function") return undefined;
+  let r;
+  try { r = await native.readText(abs); } catch { return undefined; }
+  if (!r || r.fallback) return undefined;
+  if (r.missing) return { kind: "missing", message: "This file no longer exists" };
+  if (r.binary) return { kind: "binary", message: "Binary file · no preview" };
+  return finish(abs, { text: r.text, raw: r.raw ?? r.text, crlf: r.crlf, bom: r.bom, lines: r.lines }, false);
 }
 
 /**
@@ -129,6 +150,7 @@ export function classify(path, text, cut, size) {
 export async function readDoc({ on, abs, rev, repo, asText = false }) {
   if (rev) return readAt({ on, abs, rev, repo, asText });
   if (isImage(abs) && !asText) return on ? remoteImage(abs, on) : localImage(abs);
+  if (!on) { const doc = await readNative(abs); if (doc) return doc; }
   let text;
   try { text = await readTextFile(abs, { on }); }
   catch {
@@ -301,8 +323,8 @@ function cacheName(abs, ext) {
  * -> { copied, size, missing } | null when neither can copy it.
  */
 async function copyIn(abs, dir, max) {
-  const native = await copyFile(abs, dir, max).catch(() => null);
-  if (native) return native;
+  const copied = await native.copyFile(abs, dir, max).catch(() => null);
+  if (copied) return copied;
   return robocopy(abs, dir, max);
 }
 

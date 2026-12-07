@@ -35,6 +35,10 @@ const MAX_EDITORS = 300;     // fences past this stay in the prose, uncolored
 const MAX_DIAGRAM_W = 640;   // diagram width cap at 100 %
 const COL_W = 860;           // reading column cap at 100 %; scales with the zoom
 const LEVELS = [0.7, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+// Empty rows a code view scrolls past its last line (the editor's own default is half the view).
+const TAIL_ROWS = 3;
+// Every copy's text zoom and blame switch (were per copy, in localStorage ZOOM_KEY/BLAME_KEY).
+const ZOOM_SHARED = "geocine.preview.zoom", BLAME_SHARED = "geocine.preview.blame";
 const ZOOM_KEY = "preview.zoom", WRAP_KEY = "preview.wrap", BLAME_KEY = "preview.blame.on";   // new name: blame starts off, whatever the old switch said
 const SVG_KEY = "preview.svg.code";
 const BLAME_W = 210;         // the blame column (full mode)
@@ -42,7 +46,25 @@ const BLAME_DELAY = 150;     // ms after the file shows before git blame starts
 const DEBOUNCE = 200, MAX_WAIT = 1000;   // live reload: agents write in bursts
 const POLL = 2500, MARKS_EVERY = 4000;
 const FULL_MAX = 1000;       // code files up to this many rows get the line gutter; longer ones, the ruler only
-const GUTTER = 10, RULER = 12;
+/**
+ * The app colors code off the UI thread (a few ms inline, the rest on a worker, same build as
+ * set_look): every file is colored at once, whatever its size, with no plain-first step.
+ */
+const BG_COLOR = typeof globalThis.__editor_set_look === "function";
+/**
+ * Blame notes ({ rows, notes }: row i shows notes[rows[i]]) into an Editor: as they are where
+ * the app takes them so (set_line_hints_by: a few dozen strings, not one per line), else spelled
+ * out per row.
+ */
+function putHints(state, h) {
+  if (!h) state.set_line_hints(null);
+  else if (typeof state.set_line_hints_by === "function") state.set_line_hints_by(h.rows, h.notes);
+  else state.set_line_hints(Array.from(h.rows, (r) => (r >= 0 ? h.notes[r] ?? "" : "")));
+}
+
+/** The Editor draws change marks itself (this app has set_change_marks). */
+const nativeMarks = (state) => typeof state?.set_change_marks === "function";
+const GUTTER = 10, RULER = 10;   // RULER: the editor's right margin, where the ruler floats
 // Syntax colors cost: an EditorState with a language parses its whole text with syntect on the
 // UI thread, ~3–4 ms per KB (a 75 KB file: ~250 ms), at creation and on every set_value/keystroke.
 // Without a language it is ~free. So text shows plain at once and gets its colors a step later.
@@ -139,11 +161,14 @@ export default class Preview extends View {
         ]);
       } catch {}
     }
-    const z = Number(localStorage.getItem(ZOOM_KEY));
+    // Shared, not this copy's localStorage (keyed by its props): Files, Changes and full mode
+    // keep one zoom. The old per-copy value is the fallback.
+    const z = Number(shared(ZOOM_SHARED) ?? localStorage.getItem(ZOOM_KEY));
     this.textZoom = LEVELS.includes(z) ? z : 1;
     this.codeFont = Math.round(FONT * this.textZoom);
     this.wrap = localStorage.getItem(WRAP_KEY) === "1";
-    this.blameCol = localStorage.getItem(BLAME_KEY) === "1";   // blame shown (off until turned on): the line notes, and full mode's column
+    // On until turned off: the cursor line's GitLens note is wanted (git blame runs in the background).
+    this.blameCol = shared(BLAME_SHARED) !== false;   // blame shown (off until turned on): the line notes, and full mode's column
     this.svgCode = localStorage.getItem(SVG_KEY) === "1";   // an SVG shown as its code, not drawn
     this.blame = null;    // { rows, commits } of the file on disk (blame.js), null until known
     this.blameKey = null; // what this.blame was read for: { doc, st }
@@ -237,7 +262,7 @@ export default class Preview extends View {
       catch (e) { doc = { kind: "error", message: String(e?.message ?? e) }; }
       if (this.seq !== seq || this.gen !== gen) return;
       this.loading = false;
-      if (doc.kind === "text") doc.lines = rowCount(doc.text);
+      if (doc.kind === "text") doc.lines ??= rowCount(doc.text);
       const e = this.edit;
       if (e && quiet) {
         if (doc.raw === e.raw) { cx.notify(); return; }            // our own save, or nothing new
@@ -302,7 +327,7 @@ export default class Preview extends View {
    */
   changed(gen, cx) {
     const now = Date.now();
-    const parse = this.code && !this.codeBare && this.doc?.kind === "text" && lang.forPath(this.p.path) ? this.doc.text.length / 280 : 0;   // ~ms
+    const parse = !BG_COLOR && this.code && !this.codeBare && this.doc?.kind === "text" && lang.forPath(this.p.path) ? this.doc.text.length / 280 : 0;   // ~ms
     const wait = Math.max(DEBOUNCE, 2 * parse), most = Math.max(MAX_WAIT, 8 * parse);
     this.since ??= now;
     if (this.flushing && !this.flushing.is_done()) {
@@ -379,20 +404,21 @@ export default class Preview extends View {
 
   /** A code block with its EditorState: colored now, or plain with `later` set (or for good when too large). */
   fence(b, now) {
-    const language = lang.forFence(b.info), color = Boolean(language) && b.text.length <= HL_MAX;
+    if (BG_COLOR) now = true;
+    const language = lang.forFence(b.info), color = Boolean(language) && (BG_COLOR || b.text.length <= HL_MAX);
     b.later = color && !now;
     b.state = this.fenceState(b.text, color && now ? language : null, language);
     return b;
   }
 
-  tooBig(text) { return Boolean(lang.forPath(this.p.path)) && text.length > HL_MAX; }
+  tooBig(text) { return !BG_COLOR && Boolean(lang.forPath(this.p.path)) && text.length > HL_MAX; }
 
   /** The code file's EditorState: colored at once when small, else plain now and colored on the next step. */
   makeCode(cx) {
     this.code?.release();
     const text = this.doc?.text ?? "", language = lang.forPath(this.p.path);
     this.codeBare = this.tooBig(text);
-    const now = !language || this.codeBare || text.length <= HL_SYNC || !cx;
+    const now = BG_COLOR || !language || this.codeBare || text.length <= HL_SYNC || !cx;
     this.codeLater = !now;
     this.code = this.codeState(now && !this.codeBare);
     this.colorLater(cx);
@@ -439,9 +465,10 @@ export default class Preview extends View {
   codeState(color = true) {
     const language = color ? lang.forPath(this.p.path) : null;
     const state = EditorState.new({ readonly: true, font_family: settings().font_family, font_size: this.codeFont, syntax: syntax(theme()),
-      ...(language ? { language } : {}), soft_wrap: this.wrapOn(), value: this.shownText(this.doc) });
+      ...(language ? { language } : {}), soft_wrap: this.wrapOn(), value: this.shownText(this.doc), scroll_beyond_last_line: TAIL_ROWS });
     this.findInCode(state);
-    if (this.hintsNow() && this.doc?.kind === "text") state.set_line_hints(this.hintsNow());
+    if (this.hintsNow() && this.doc?.kind === "text") putHints(state, this.hintsNow());
+    this.applyMarks([state]);   // also when none: the gutter's strip is there from the start
     return state;
   }
 
@@ -477,8 +504,20 @@ export default class Preview extends View {
   /** Soft wrap of the code view: the person's toggle, and always for JSON. */
   wrapOn() { return this.wrap || lang.wraps(lang.forPath(this.p.path ?? "")); }
 
-  /** EditorStates take their font and colors at creation: new ones in place (plain first, colored by steps). */
+  /**
+   * New font or colors (zoom, theme): every live EditorState takes them in place (set_look),
+   * so nothing is parsed or colored again and the caret, scroll and undo stay. An app
+   * without set_look gets new states, as before.
+   */
   refont(cx) {
+    const states = [this.code, this.edit?.state, ...this.blocks.map((b) => b.state)].filter(Boolean);
+    if (states.length && typeof states[0].set_look === "function") {
+      const look = { font_family: settings().font_family ?? null, font_size: this.codeFont, syntax: syntax(theme()) };
+      for (const s of states) s.set_look(look);
+      for (const b of this.blocks) b.vis = null;
+      this.applyMarks();   // their colors follow the theme
+      return;
+    }
     if (this.code) this.makeCode(cx);
     if (this.edit) { const v = this.edit.state.value(); this.edit.state.release(); this.edit.state = this.editState(v); this.colorEdit(cx); }
     const t0 = Date.now();
@@ -586,7 +625,8 @@ export default class Preview extends View {
   setBlame(b) {
     this.blame = b;
     this.blameRuns = null;
-    this.blameHints = b ? blm.hints(b) : null;
+    // A note per commit and a commit per row: the Editors share each note across its rows.
+    this.blameHints = b ? { rows: b.rows, notes: blm.notes(b) } : null;
     this.applyHints();
   }
 
@@ -596,16 +636,21 @@ export default class Preview extends View {
 
   applyHints() {
     const h = this.hintsNow();
-    if (this.code) this.code.set_line_hints(this.doc?.kind === "text" ? h : null);
-    if (this.edit?.state) this.edit.state.set_line_hints(this.edit.dirty ? null : h);
+    if (this.code) putHints(this.code, this.doc?.kind === "text" ? h : null);
+    if (this.edit?.state) putHints(this.edit.state, this.edit.dirty ? null : h);
   }
 
   toggleBlame(cx) {
-    this.blameCol = !this.blameCol;
-    try { localStorage.setItem(BLAME_KEY, this.blameCol ? "1" : "0"); } catch {}
-    if (this.blameCol && this.lastStatus !== undefined) this.queueBlame(cx, this.lastStatus);
-    this.applyHints();
+    this.setBlameOn(!this.blameCol, cx);
+    setShared(BLAME_SHARED, this.blameCol);
     cx.notify();
+  }
+
+  setBlameOn(on, cx) {
+    if (on === this.blameCol) return;
+    this.blameCol = on;
+    if (on && this.lastStatus !== undefined) this.queueBlame(cx, this.lastStatus);
+    this.applyHints();
   }
 
   /** The blame button shows: a file git tracks (its marks known), as of the disk, not too long. */
@@ -622,7 +667,25 @@ export default class Preview extends View {
     // The ruler draws at most RULER_MAX of each (a file changed all over has thousands).
     const byRow = new Map(runs.map((r) => [r.from - 1, r])), keep = thin(runs.map((r) => r.from - 1), rows);
     this.codeMarks = { runs, dels, sum: git.summary(m), rulerRuns: keep.map((r) => byRow.get(r)), rulerDels: thin(dels, rows) };
+    this.applyMarks();
   }
+
+  /**
+   * The change marks, drawn by the Editors themselves where the app can (set_change_marks):
+   * a bar in the gutter's strip on every changed line of any file, and the scrollbar's
+   * ruler, with nothing shifting and nothing drawn by this view. Older apps: the view's own.
+   */
+  applyMarks(states = [this.code, this.edit?.state]) {
+    const m = this.doc?.kind === "text" ? this.codeMarks : null, t = theme();
+    const list = m ? [
+      ...m.runs.map((r) => ({ line: r.from - 1, count: r.n, color: r.kind === "a" ? t.ansi2 : t.ansi4 })),
+      ...m.dels.map((n) => ({ line: n, count: 0, color: t.ansi1 })),
+    ] : [];
+    for (const s of states) if (nativeMarks(s)) s.set_change_marks(list);
+  }
+
+  /** The marks this view draws itself: none where the Editor draws them. */
+  drawnMarks(state = this.code) { return nativeMarks(state) ? null : this.codeMarks; }
 
   // ---- zoom and wrap ----------------------------------------------------------------
 
@@ -630,17 +693,25 @@ export default class Preview extends View {
     const i = LEVELS.indexOf(this.textZoom);
     const z = a === "reset" ? 1 : LEVELS[Math.max(0, Math.min(LEVELS.length - 1, i + (a === "in" ? 1 : -1)))];
     if (z === this.textZoom) return;
+    this.setZoom(z, cx);
+    setShared(ZOOM_SHARED, z);
+    cx.notify();
+  }
+
+  setZoom(z, cx) {
+    if (z === this.textZoom) return;
     this.textZoom = z;
-    try { if (z === 1) localStorage.removeItem(ZOOM_KEY); else localStorage.setItem(ZOOM_KEY, String(z)); } catch {}
     const font = Math.round(FONT * z);
     if (font !== this.codeFont) { this.codeFont = font; this.refont(cx); }
-    cx.notify();
   }
 
   toggleWrap(cx) {
     this.wrap = !this.wrap;
     try { localStorage.setItem(WRAP_KEY, this.wrap ? "1" : "0"); } catch {}
-    if (this.code) this.makeCode(cx);
+    // In place: the text, caret, scroll and colors stay (no new state to color again). The
+    // editor, too: it kept the wrap it was opened with.
+    this.code?.set_soft_wrap(this.wrapOn());
+    this.edit?.state?.set_soft_wrap(this.wrapOn() || this.doc?.kind === "markdown");
     cx.notify();
   }
 
@@ -865,17 +936,18 @@ export default class Preview extends View {
   editing() { return Boolean(this.edit) && (this.doc?.kind !== "markdown" || this.source); }
 
   /** color: "now" (up to EDIT_HL_MAX), "later" (plain first, colorEdit after), false. */
-  editState(value, color = value.length <= EDIT_HL_MAX ? "now" : value.length <= HL_MAX ? "later" : false) {
+  editState(value, color = BG_COLOR || value.length <= EDIT_HL_MAX ? "now" : value.length <= HL_MAX ? "later" : false) {
     const language = color === "now" || color === true ? lang.forPath(this.p.path) : null, e = this.edit;
     e.plain = !language && Boolean(lang.forPath(this.p.path));
     e.colorLater = color === "later" && e.plain;
     const state = EditorState.new({ readonly: false, font_family: settings().font_family, font_size: this.codeFont, syntax: syntax(theme()),
-      ...(language ? { language } : {}), soft_wrap: this.wrapOn() || this.doc?.kind === "markdown", value: "", line_numbers: true });
+      ...(language ? { language } : {}), soft_wrap: this.wrapOn() || this.doc?.kind === "markdown", value: "", line_numbers: true, scroll_beyond_last_line: TAIL_ROWS });
     // The text goes in after: a value given at creation leaves the caret, and the view, at
     // its end; set_value starts at the top.
     state.set_value(value);
     state.on("change", (_e, cx) => { if (this.edit === e) this.setDirty(state.value() !== e.base, cx); });
-    if (this.hintsNow() && !e.dirty) state.set_line_hints(this.hintsNow());
+    if (this.hintsNow() && !e.dirty) putHints(state, this.hintsNow());
+    this.applyMarks([state]);
     return state;
   }
 
@@ -936,7 +1008,7 @@ export default class Preview extends View {
     const e = this.edit;
     if (!e || e.dirty === d) return;
     e.dirty = d;
-    e.state?.set_line_hints(d ? null : this.hintsNow());
+    if (e.state) putHints(e.state, d ? null : this.hintsNow());
     if (d && this.note === "Saved") this.note = null;
     this.p.onDirty?.(d, cx);
     cx.notify();
@@ -1018,7 +1090,7 @@ export default class Preview extends View {
       let doc;
       try { doc = await readDoc({ on: null, abs, rev: null, repo: null }); } catch { doc = null; }
       if (this.edit !== e || !doc || doc.raw === undefined) return;
-      if (doc.kind === "text") doc.lines = rowCount(doc.text);
+      if (doc.kind === "text") doc.lines ??= rowCount(doc.text);
       if (doc.kind === "markdown") doc.segments = splitPictures(splitQuotes(segment(doc.text)));
       e.doc = doc; e.raw = doc.raw; e.base = doc.text; e.conflict = false; e.error = null;
       e.state.set_value(doc.text);
@@ -1127,6 +1199,13 @@ export default class Preview extends View {
       // Theme or font changed: colors are baked into the EditorStates, so rebuild them (not from render).
       this.themeSig = s;
       cx.timer.after(1, (cx) => { this.refont(cx); for (const b of this.blocks) if (b.kind === "mmd") b.d = null; this.diagrams(cx); cx.notify(); });
+    }
+    // Another copy changed the shared zoom or blame switch: follow it (not from render).
+    const zs = shared(ZOOM_SHARED), bs = shared(BLAME_SHARED);
+    const z = LEVELS.includes(zs) ? zs : this.textZoom, b = bs !== false;
+    if ((z !== this.textZoom || b !== this.blameCol) && !this.following) {
+      this.following = true;
+      cx.timer.after(1, (cx) => { this.following = false; this.setZoom(z, cx); this.setBlameOn(b, cx); cx.notify(); });
     }
     if (this.topMoved) {
       // The repo top arrived: pictures written from the repo's top ("/docs/a.png") can be found now.
@@ -1297,14 +1376,14 @@ export default class Preview extends View {
 
   /** The editor: the whole file, writable, with the change ruler of the last save. */
   editView(t) {
-    const m = this.codeMarks, e = this.edit;
+    const e = this.edit, m = this.drawnMarks(e.state);
     const rows = Math.max(1, this.doc?.lines ?? 1), pct = (n) => `${(100 * n) / rows}%`;
     const at = (el, from, n) => (2 * from + n <= rows ? el.top(pct(from)) : el.bottom(pct(rows - from - n)));
-    return h_flex().size_full().min_h(0)
+    return h_flex().size_full().min_h(0).relative()
       .child(div().flex_1().min_w(0).h_full().pt(4).pl(4).border_l(2).border_color(e.dirty ? t.ansi3 : t.accent).child(Editor.new(e.state).size_full()))
-      .when(Boolean(m) && !e.dirty, (el) => el.child(div().w(RULER).flex_none().h_full().relative().border_l(1).border_color(t.border).bg(t.chrome)
-        .children(m.rulerRuns.map((r) => at(div().absolute().left(3).w(RULER - 7).h(pct(r.n)).min_h(3).rounded(1).bg(r.kind === "a" ? t.ansi2 : t.ansi4), r.from - 1, r.n)))
-        .children(m.rulerDels.map((n) => at(div().absolute().left(2).w(RULER - 5).h(2).rounded(1).bg(t.ansi1), n, 0)))));
+      .when(Boolean(m) && !e.dirty, (el) => el.child(div().absolute().top(0).bottom(0).right(0).w(RULER)
+        .children(m.rulerRuns.map((r) => at(div().absolute().left(1).w(3).h(pct(r.n)).min_h(3).rounded(1).bg(r.kind === "a" ? t.ansi2 : t.ansi4), r.from - 1, r.n)))
+        .children(m.rulerDels.map((n) => at(div().absolute().left(0).w(5).h(2).rounded(1).bg(t.ansi1), n, 0)))));
   }
 
   // ---- Markdown ------------------------------------------------------------------------
@@ -1394,7 +1473,7 @@ export default class Preview extends View {
 
   codeLayout() {
     // While finding, the Editor scrolls itself: it can scroll to a match (an outer box can't).
-    if ((!this.codeMarks && !this.blameShown()) || !this.doc || this.wrapOn() || this.ds) return "plain";
+    if ((!this.drawnMarks() && !this.blameShown()) || !this.doc || this.wrapOn() || this.ds) return "plain";
     return this.doc.lines <= FULL_MAX ? "full" : "plain";
   }
 
@@ -1404,7 +1483,7 @@ export default class Preview extends View {
    * An overview ruler on the right shows the whole file's changes and find hits.
    */
   codeView(t) {
-    const editor = Editor.new(this.code).size_full(), m = this.codeMarks, ds = this.ds;
+    const editor = Editor.new(this.code).size_full(), m = this.drawnMarks(), ds = this.ds;
     const hits = ds?.hits.length ? ds.hits : null, cur = hits ? hits[ds.at].line : 0;
     let body;
     if (this.codeLayout() === "plain") {
@@ -1428,11 +1507,13 @@ export default class Preview extends View {
     }
     const rows = Math.max(1, this.doc.lines), pct = (n) => `${(100 * n) / rows}%`;
     const at = (el, from, n) => (2 * from + n <= rows ? el.top(pct(from)) : el.bottom(pct(rows - from - n)));
-    return h_flex().size_full().min_h(0).child(body)
-      .when(Boolean(m) || Boolean(hits), (el) => el.child(div().w(RULER).flex_none().h_full().relative().border_l(1).border_color(t.border).bg(t.chrome)
+    // The overview ruler floats over the editor's right margin, under its scrollbar (as VS
+    // Code's): no column of its own, so the text runs to the edge.
+    return h_flex().size_full().min_h(0).relative().child(body)
+      .when(Boolean(m) || Boolean(hits), (el) => el.child(div().absolute().top(0).bottom(0).right(0).w(RULER)
         .when(Boolean(m), (e) => e
-          .children(m.rulerRuns.map((r) => at(div().absolute().left(3).w(RULER - 7).h(pct(r.n)).min_h(3).rounded(1).bg(r.kind === "a" ? t.ansi2 : t.ansi4), r.from - 1, r.n)))
-          .children(m.rulerDels.map((n) => at(div().absolute().left(2).w(RULER - 5).h(2).rounded(1).bg(t.ansi1), n, 0))))
+          .children(m.rulerRuns.map((r) => at(div().absolute().left(1).w(3).h(pct(r.n)).min_h(3).rounded(1).bg(r.kind === "a" ? t.ansi2 : t.ansi4), r.from - 1, r.n)))
+          .children(m.rulerDels.map((n) => at(div().absolute().left(0).w(5).h(2).rounded(1).bg(t.ansi1), n, 0))))
         .when(Boolean(hits), (e) => e.children(this.rulerHits(rows).map((r) => at(div().absolute().right(0).w(r === cur - 1 ? RULER - 1 : 4).h(pct(1))
           .min_h(r === cur - 1 ? 3 : 2).bg(r === cur - 1 ? t.foreground : t.accent), r, 1))))));
   }

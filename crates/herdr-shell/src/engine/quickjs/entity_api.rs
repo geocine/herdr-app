@@ -458,10 +458,15 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
     globals.set(
         "__editor_state_new",
         Func::from(
-            move |ctx: Ctx<'_>, json: String| -> JsResult<EntityHandle> {
+            // HERDR FORK: the text comes as its own string, not inside the JSON: quoting and
+            // parsing a big file twice cost ~5 ms of a 500 KB open on the UI thread.
+            move |ctx: Ctx<'_>, json: String, value: rquickjs::function::Opt<String>| -> JsResult<EntityHandle> {
                 refuse_creation_in_render(&ctx, "EditorState.new(...)")?;
-                let options: crate::entities::EditorOptions = serde_json::from_str(&json)
+                let mut options: crate::entities::EditorOptions = serde_json::from_str(&json)
                     .map_err(|error| Exception::throw_type(&ctx, &error.to_string()))?;
+                if let Some(value) = value.0 {
+                    options.value = value;
+                }
                 // HERDR: reject invalid editor font sizes before retaining state.
                 if options
                     .font_size
@@ -478,23 +483,7 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
                     options.tab_size,
                     options.hard_tabs,
                 )?;
-                let mut colors = std::collections::HashMap::new();
-                for (name, value) in &options.syntax {
-                    let color = crate::value::Bridged::Str(value.clone())
-                        .as_color()
-                        .map_err(|error| Exception::throw_type(&ctx, &error.to_string()))?;
-                    colors.insert(name.clone(), color);
-                }
-                // HERDR: `selection` in the colors is the editor's selection (and find
-                // highlight) colour, not a syntax style: translucent keeps the text readable.
-                let selection = colors.remove("selection");
-                let mut style = gpui_base::input::InputEditorStyle {
-                    highlight_styles: std::sync::Arc::new(crate::syntax::SyntaxStyles(colors)),
-                    ..Default::default()
-                };
-                if let Some(selection) = selection {
-                    style.selection = selection.into();
-                }
+                let style = editor_style(&ctx, &options.syntax)?;
                 let store = alive(&ctx, &create_editor)?;
                 scope::with_current(|window, cx| {
                     store
@@ -510,6 +499,129 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
                         .map_err(|_| entity_limit_reached(&ctx))
                 })
                 .ok_or_else(|| needs_call(&ctx, "EditorState.new(...)"))?
+            },
+        ),
+    )?;
+
+    // HERDR FORK: font and colors of a live editor, in place (zoom, theme): no new state, so
+    // no new parse, no lost caret, scroll or undo. Each key given replaces; null clears a font.
+    let look_editor = runtime.clone();
+    globals.set(
+        "__editor_set_look",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, json: String| -> JsResult<()> {
+                refuse_mutation_in_render(&ctx, "set_look")?;
+                let bad = |what: &str| Exception::throw_type(&ctx, &format!("set_look: {what}"));
+                let serde_json::Value::Object(mut look) = serde_json::from_str(&json)
+                    .map_err(|error| Exception::throw_type(&ctx, &error.to_string()))?
+                else {
+                    return Err(bad("expects an object"));
+                };
+                // Absent: unchanged; null: back to the default; a value: that.
+                let font_family = match look.remove("font_family") {
+                    None => None,
+                    Some(serde_json::Value::Null) => Some(None),
+                    Some(serde_json::Value::String(family)) => Some(Some(family)),
+                    Some(_) => return Err(bad("font_family must be a string or null")),
+                };
+                let font_size = match look.remove("font_size") {
+                    None => None,
+                    Some(serde_json::Value::Null) => Some(None),
+                    Some(serde_json::Value::Number(n)) => match n.as_f64() {
+                        Some(size) if size.is_finite() && size > 0. => Some(Some(size as f32)),
+                        _ => return Err(bad("font_size must be positive and finite")),
+                    },
+                    Some(_) => return Err(bad("font_size must be a number or null")),
+                };
+                let syntax: Option<std::collections::HashMap<String, String>> = match look.remove("syntax") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(value) => Some(serde_json::from_value(value).map_err(|_| bad("syntax must map names to colors"))?),
+                };
+                if let Some(key) = look.keys().next() {
+                    return Err(bad(&format!("unknown key `{key}`")));
+                }
+                let style = syntax.as_ref().map(|syntax| editor_style(&ctx, syntax)).transpose()?;
+                let state = live_editor(&ctx, &look_editor, handle)?;
+                let store = alive(&ctx, &look_editor)?;
+                store.entities().set_editor_font(handle, font_family, font_size);
+                scope::with_current(|_window, cx| {
+                    state.update(cx, |state, cx| {
+                        if let Some(style) = style {
+                            state.set_editor_style(style);
+                        }
+                        cx.notify();
+                    })
+                })
+                .ok_or_else(|| needs_call(&ctx, "set_look()"))
+            },
+        ),
+    )?;
+
+    // HERDR FORK: change marks drawn by the editor itself: a bar in the gutter's strip (no
+    // column of the mod's, nothing shifts) and a mark on the scrollbar track's left lane.
+    // [{ line (from 0), count (0: a boundary above `line`, deleted lines), color }].
+    let marks_editor = runtime.clone();
+    globals.set(
+        "__editor_set_marks",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, json: String| -> JsResult<()> {
+                refuse_mutation_in_render(&ctx, "set_change_marks")?;
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Mark {
+                    line: usize,
+                    #[serde(default)]
+                    count: usize,
+                    color: String,
+                }
+                let marks: Vec<Mark> = serde_json::from_str(&json)
+                    .map_err(|error| Exception::throw_type(&ctx, &format!("set_change_marks: {error}")))?;
+                let mut colored = Vec::with_capacity(marks.len());
+                for mark in marks {
+                    let color: gpui::Hsla = crate::value::Bridged::Str(mark.color.clone())
+                        .as_color()
+                        .map_err(|error| Exception::throw_type(&ctx, &error.to_string()))?;
+                    colored.push((mark.line, mark.count, color));
+                }
+                let state = live_editor(&ctx, &marks_editor, handle)?;
+                let store = alive(&ctx, &marks_editor)?;
+                let existing = store.entities().editor_marks(handle);
+                scope::with_current(|_window, cx| {
+                    use gpui_base::input::{GutterDecoration, OverviewRulerDecoration, OverviewRulerLane, RopeExt as _};
+                    let (gutter, ruler): (Vec<_>, Vec<_>) = {
+                        let text = state.read(cx).text();
+                        let lines = text.lines_len();
+                        let at = |line: usize| if line >= lines { text.len() } else { text.line_start_offset(line) };
+                        colored
+                            .iter()
+                            .map(|&(line, count, color)| {
+                                // Up to the last line's newline, so the line after isn't touched.
+                                let start = at(line);
+                                let range = start..if count == 0 { start } else { at(line + count).saturating_sub(1).max(start + 1) };
+                                (
+                                    GutterDecoration::new(range.clone()).with_color(color),
+                                    OverviewRulerDecoration::new(range).with_lane(OverviewRulerLane::Left).with_color(color),
+                                )
+                            })
+                            .unzip()
+                    };
+                    match existing {
+                        Some((g, r)) => {
+                            g.set(gutter, cx);
+                            r.set(ruler, cx);
+                        }
+                        None => {
+                            let made = state.update(cx, |state, cx| {
+                                (
+                                    state.create_gutter_decorations_collection(gutter, cx),
+                                    state.create_overview_ruler_decorations_collection(ruler, cx),
+                                )
+                            });
+                            store.entities().set_editor_marks(handle, made);
+                        }
+                    }
+                })
+                .ok_or_else(|| needs_call(&ctx, "set_change_marks()"))
             },
         ),
     )?;
@@ -667,6 +779,27 @@ pub fn install(ctx: &Ctx<'_>, module: &Object<'_>, runtime: Weak<ShellRuntime>) 
                 let hints = (!hints.is_empty()).then(|| hints.into_iter().map(gpui::SharedString::from).collect());
                 scope::with_current(|_window, cx| state.update(cx, |state, cx| state.set_line_hints(hints, cx)))
                     .ok_or_else(|| needs_call(&ctx, "set_line_hints()"))
+            },
+        ),
+    )?;
+
+    // HERDR FORK: line hints as a note per row index (blame: a few dozen commits for ten
+    // thousand lines): one string crosses per note, and rows share it.
+    let hint_by_editor = runtime.clone();
+    globals.set(
+        "__editor_set_line_hints_by",
+        Func::from(
+            move |ctx: Ctx<'_>, handle: EntityHandle, rows: Vec<i32>, notes: Vec<String>| -> JsResult<()> {
+                let state = live_editor(&ctx, &hint_by_editor, handle)?;
+                let notes: Vec<gpui::SharedString> = notes.into_iter().map(gpui::SharedString::from).collect();
+                let empty = gpui::SharedString::default();
+                let hints: Vec<gpui::SharedString> = rows
+                    .iter()
+                    .map(|&r| usize::try_from(r).ok().and_then(|r| notes.get(r)).unwrap_or(&empty).clone())
+                    .collect();
+                let hints = (!hints.is_empty()).then_some(hints);
+                scope::with_current(|_window, cx| state.update(cx, |state, cx| state.set_line_hints(hints, cx)))
+                    .ok_or_else(|| needs_call(&ctx, "set_line_hints_by()"))
             },
         ),
     )?;
@@ -2094,6 +2227,31 @@ fn subscribe_calendar(
         ));
     }
     Ok(subscribed)
+}
+
+// HERDR: an editor's colors from a mod's `syntax` map (EditorState.new and set_look).
+// `selection` is the editor's selection (and find highlight) colour, not a syntax style:
+// translucent keeps the text readable.
+fn editor_style(
+    ctx: &Ctx<'_>,
+    syntax: &std::collections::HashMap<String, String>,
+) -> JsResult<gpui_base::input::InputEditorStyle> {
+    let mut colors = std::collections::HashMap::new();
+    for (name, value) in syntax {
+        let color = crate::value::Bridged::Str(value.clone())
+            .as_color()
+            .map_err(|error| Exception::throw_type(ctx, &error.to_string()))?;
+        colors.insert(name.clone(), color);
+    }
+    let selection = colors.remove("selection");
+    let mut style = gpui_base::input::InputEditorStyle {
+        highlight_styles: std::sync::Arc::new(crate::syntax::SyntaxStyles(colors)),
+        ..Default::default()
+    };
+    if let Some(selection) = selection {
+        style.selection = selection.into();
+    }
+    Ok(style)
 }
 
 fn alive(ctx: &Ctx<'_>, runtime: &Weak<ShellRuntime>) -> JsResult<std::rc::Rc<ShellRuntime>> {

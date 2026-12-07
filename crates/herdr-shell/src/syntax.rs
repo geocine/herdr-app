@@ -1,27 +1,120 @@
 // HERDR: built-in pure-Rust syntax highlighting for script editors, adapted from Base's showcase.
 // The parse itself (incremental) is syntax_core.rs.
-use std::{collections::HashMap, ops::Range};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    ops::Range,
+    rc::Rc,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use gpui::{Context, HighlightStyle, SharedString, Window};
 use gpui_base::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter, Rope,
 };
 
-use crate::syntax_core::Parse;
+use crate::syntax_core::{Parse, parse_chunk};
 #[cfg(test)]
 use crate::syntax_core::find_syntax;
+
+/// HERDR FORK: how long an edit (or a new text) is parsed on the UI thread before the rest
+/// goes to a worker: a keystroke usually finishes inside it, so typing colors at once, and a
+/// huge file shows its top colored in the first frame without holding the window up.
+const INLINE: Duration = Duration::from_millis(4);
+/// How long a worker parses before handing a stretch in (the lock is held only to hand it in).
+const CHUNK: Duration = Duration::from_millis(12);
 
 /// Base's parser-independent highlighting API over syntect, which identifies scopes; the
 /// application-owned resolver supplies all colors and font styles.
 pub(crate) struct SyntectHighlighter {
     language: SharedString,
-    parse: Parse,
+    parse: Arc<Mutex<Parse>>,
+    /// A worker thread is parsing (set and cleared under the parse's lock).
+    working: Arc<AtomicBool>,
+    /// Stretches handed in by workers, so the editor repaints as colors arrive.
+    progress: Arc<AtomicU64>,
+    /// A task is repainting the editor while a worker parses.
+    watching: Rc<Cell<bool>>,
     fold_ranges: Vec<FoldRange>,
 }
 
 impl SyntectHighlighter {
     pub(crate) fn new(language: &str) -> Option<Self> {
-        Some(Self { language: language.to_owned().into(), parse: Parse::new(language)?, fold_ranges: Vec::new() })
+        Some(Self {
+            language: language.to_owned().into(),
+            parse: Arc::new(Mutex::new(Parse::new(language)?)),
+            working: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(AtomicU64::new(0)),
+            watching: Rc::new(Cell::new(false)),
+            fold_ranges: Vec::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Parse> {
+        self.parse.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Parses what's left on a worker thread (one at a time), stopping when it's done or
+    /// nobody holds the highlighter any more.
+    fn start_worker(&self, parse: &MutexGuard<'_, Parse>) {
+        if parse.done() || self.working.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (shared, working, progress) = (self.parse.clone(), self.working.clone(), self.progress.clone());
+        let spawned = std::thread::Builder::new().name("herdr-syntax".into()).spawn(move || {
+            let mut names = HashMap::new();
+            loop {
+                let job = {
+                    let parse = shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match parse.job() {
+                        Some(job) if Arc::strong_count(&shared) > 1 => job,
+                        _ => {
+                            working.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                };
+                let chunk = parse_chunk(job, &mut names, Instant::now() + CHUNK, usize::MAX);
+                shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).absorb(chunk);
+                progress.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        if spawned.is_err() {
+            self.working.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Repaints the editor as a worker hands colors in: once soon (the screen the inline
+    /// parse didn't reach), then 4 times a second, and once when it's done. Each repaint
+    /// re-renders the mod around the editor too, so fewer is better: rows already colored
+    /// on screen don't change as the worker goes on below them.
+    fn watch(&self, cx: &mut Context<EditorState>) {
+        if self.watching.replace(true) {
+            return;
+        }
+        let (watching, working, progress) = (self.watching.clone(), self.working.clone(), self.progress.clone());
+        cx.spawn(async move |this, cx| {
+            let mut seen = progress.load(Ordering::Relaxed);
+            for tick in 0u32.. {
+                let wait = if tick == 0 { 32 } else { 250 };
+                cx.background_executor().timer(Duration::from_millis(wait)).await;
+                let busy = working.load(Ordering::SeqCst);
+                let now = progress.load(Ordering::Relaxed);
+                if (now != seen || !busy) && this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+                seen = now;
+                if !busy {
+                    break;
+                }
+            }
+            watching.set(false);
+        })
+        .detach();
     }
 }
 
@@ -36,16 +129,28 @@ impl InputHighlighter for SyntectHighlighter {
         text: &Rope,
         folding: bool,
         _window: &mut Window,
-        _cx: &mut Context<EditorState>,
+        cx: &mut Context<EditorState>,
     ) {
         // Read the rope once and reuse that string for folding too.
-        let text = text.to_string();
-        self.parse.apply(edit.map(|e| (e.start_byte, e.old_end_byte, e.new_end_byte)), &text);
+        let text: Arc<str> = Arc::from(text.to_string());
         self.fold_ranges = if folding {
             brace_fold_ranges(&text)
         } else {
             Vec::new()
         };
+        let mut parse = self.lock();
+        // The same text again (the editor's first paint asks after creation): nothing new.
+        let again = edit.is_none() && parse.text() == &*text;
+        if !again {
+            parse.apply(edit.map(|e| (e.start_byte, e.old_end_byte, e.new_end_byte)), text);
+            // A worker may be mid-stretch on the old text; it drops that and takes this.
+            parse.run_until(Instant::now() + INLINE);
+        }
+        if !parse.done() {
+            self.start_worker(&parse);
+            drop(parse);
+            self.watch(cx);
+        }
     }
 
     fn styles(
@@ -53,7 +158,7 @@ impl InputHighlighter for SyntectHighlighter {
         range: &Range<usize>,
         resolver: &dyn HighlightStyleResolver,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        resolve_styles(&self.parse.highlights_in(range), range, resolver)
+        resolve_styles(&self.lock().highlights_in(range), range, resolver)
     }
 
     fn fold_ranges(&self, _: &Rope) -> Vec<FoldRange> {
@@ -212,10 +317,10 @@ mod tests {
     }
 
     fn highlight_names<'a>(language: &str, text: &'a str) -> Vec<(&'a str, &'static str)> {
-        let mut highlighter = SyntectHighlighter::new(language).unwrap();
-        highlighter.parse.apply(None, text);
+        let highlighter = SyntectHighlighter::new(language).unwrap();
+        highlighter.lock().apply_now(None, text);
         highlighter
-            .parse
+            .lock()
             .highlights_in(&(0..text.len()))
             .into_iter()
             .map(|(range, name)| (text[range].trim(), name))

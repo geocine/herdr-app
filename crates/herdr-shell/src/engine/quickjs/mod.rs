@@ -7331,7 +7331,10 @@ globalThis.__gpui = (() => {
     // HERDR: code editor uses the same value/event lifecycle as TextareaState.
     EditorState: {
       new: (options = {}) => {
-        const handle = __editor_state_new(JSON.stringify(options));
+        // HERDR FORK: a string value travels on its own; quoting a big file into JSON is slow.
+        const handle = typeof options?.value === "string"
+          ? __editor_state_new(JSON.stringify({ ...options, value: undefined }), options.value)
+          : __editor_state_new(JSON.stringify(options));
         return {
           __handle: handle,
           selected_range: () => __editor_text_call(handle, "selected_range", []),
@@ -7343,12 +7346,16 @@ globalThis.__gpui = (() => {
           search_go: (index) => __editor_search_go(handle, Math.max(0, Math.floor(Number(index) || 0))),
           search_close: () => __editor_search_close(handle),
           set_line_hints: (hints) => __editor_set_line_hints(handle, Array.isArray(hints) ? hints.map((h) => String(h ?? "")) : []),
+          set_line_hints_by: (rows, notes) =>
+            __editor_set_line_hints_by(handle, rows ? Array.from(rows, (r) => r | 0) : [], Array.isArray(notes) ? notes.map((n) => String(n ?? "")) : []),
           on: (event, handler) => __editor_on(handle, String(event), handler),
           set_tab_size: (tab_size, hard_tabs = false) =>
             __editor_set_tab_size(handle, Number(tab_size), Boolean(hard_tabs)),
           focus: () => __editor_focus(handle),
           blur: () => __editor_blur(handle),
           set_soft_wrap: (wrap) => __editor_set_soft_wrap(handle, Boolean(wrap)),
+          set_look: (look) => __editor_set_look(handle, JSON.stringify(look ?? {})),
+          set_change_marks: (marks) => __editor_set_marks(handle, JSON.stringify(Array.isArray(marks) ? marks : [])),
           release: () => __editor_release(handle),
         };
       },

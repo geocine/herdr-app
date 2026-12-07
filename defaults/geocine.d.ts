@@ -20,5 +20,19 @@ export function walk(root: string, options?: { depth?: number; prune?: string[];
 /** Which of `rels` (relative to `root`) exist, and whether each is a folder ("d") or a file ("f"). */
 export function kinds(root: string, rels: string[]): Promise<[string, "d" | "f"][]>;
 
+/** Who last changed each line of `name` (in folder `cwd`), as on disk: git blame run and read
+ *  natively. `rows[i]` is line i's commit in `commits` (-1: none). null when git can't say. */
+export function blame(cwd: string, name: string): Promise<{ rows: number[]; commits: { hash: string; author: string; time: number; summary: string; mine: boolean; uncommitted: boolean }[] } | null>;
+
+/** A UTF-8 text file up to 1 MiB, ready to show: line ends made `\n`, BOM dropped, rows counted.
+ *  `raw` (the file as on disk) only when it differs from `text`. `fallback` when it can't be
+ *  read that way (not UTF-8, bigger, unreadable). */
+export function readText(path: string): Promise<
+  | { missing: true }
+  | { fallback: true }
+  | { binary: true }
+  | { text: string; raw?: string; crlf: boolean; bom: boolean; lines: number }
+>;
+
 /** Copies a file into `dir` (made if missing) under its own name, unless it is over `max` bytes. */
 export function copyFile(src: string, dir: string, max?: number): Promise<{ copied: boolean; size: number | null; missing: boolean }>;

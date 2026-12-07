@@ -3310,6 +3310,12 @@ const BASE: &str = r#"  /** A row. */
      * note is drawn dimmed after the end of its line. `null` or `[]` removes them.
      */
     set_line_hints(hints: string[] | null): void;
+    /**
+     * HERDR: the same notes as `set_line_hints`, given as a note index per row: row i shows
+     * `notes[rows[i]]` (none when out of range or negative). For many rows sharing a few
+     * notes (blame), it is much cheaper. Empty `rows` removes the hints.
+     */
+    set_line_hints_by(rows: ArrayLike<number>, notes: string[]): void;
     on(event: "change" | "submit" | "focus" | "blur" | "paste_other", handler: (event: InputEvent, cx: Context) => void): boolean;
     /** Changes the indent once the file's style is known. `hard_tabs` defaults to false. */
     set_tab_size(tab_size: number, hard_tabs?: boolean): void;
@@ -3322,6 +3328,19 @@ const BASE: &str = r#"  /** A row. */
     blur(): void;
     /** Wraps long lines instead of scrolling sideways, keeping the text and selection. */
     set_soft_wrap(wrap: boolean): void;
+    /**
+     * HERDR: font and colors in place (zoom, theme), keeping the text, colors already
+     * worked out, caret, scroll and undo. Each key given replaces (`null` font: the
+     * default again); `syntax` takes the same names as `EditorState.new`.
+     */
+    set_look(look: { font_family?: string | null; font_size?: number | null; syntax?: Record<string, string> }): void;
+    /**
+     * HERDR: change marks the editor draws itself, as VS Code's: a bar in a thin strip of
+     * the gutter and a mark on the scrollbar track. `line` is from 0; `count` lines (0: a
+     * boundary above `line`, for deleted lines). The marks move with edits; `[]` removes
+     * them. The strip appears with the first call (an empty list too) and stays.
+     */
+    set_change_marks(marks: { line: number; count?: number; color: string }[]): void;
     /** Frees the state; it can't be read or drawn afterwards. Not a blur. */
     release(): boolean;
   }
@@ -3346,6 +3365,9 @@ const BASE: &str = r#"  /** A row. */
       tab_size?: number;
       /** Tab inserts a `\t` instead of spaces. Defaults to false. */
       hard_tabs?: boolean;
+      /** Empty rows the view can scroll past the last line: 0 stops with the last line at
+       * the bottom. Defaults to half the viewport, as code editors do. */
+      scroll_beyond_last_line?: number;
       /** Semantic colors: keyword, string, comment, function, type, number,
        * constant, variable, operator, punctuation, boolean, string.escape.
        * Markdown ("markdown" or "md") adds heading, strong, emphasis, code,
