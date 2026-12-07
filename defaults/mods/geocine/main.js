@@ -57,13 +57,25 @@ export default class Geocine extends View {
         cx.timer.after(0, (cx) => { this.view.openTarget?.(want, cx); this.view.handle?.focus?.(); cx.notify(); });
       }
     }
+    // A view keeps the Preview and Diff it mounted (cx.new). When the mod's code reloads in
+    // place (its files changed: an update, a hot reload), those belong to the old code and
+    // can't be drawn any more: drop them, draw without them once, and let the view mount
+    // fresh ones.
+    let body;
+    try { body = this.view.render(cx); }
+    catch (e) {
+      if (!/released and can no longer be mounted/.test(String(e?.message ?? e))) throw e;
+      for (const k of Object.keys(this.view)) if (this.view[k]?.__entity) this.view[k] = null;
+      cx.timer.after(0, (cx) => { this.view.revive?.(cx); cx.notify(); });
+      body = div().size_full();
+    }
     // The tab bar sits on the layout's chrome, so the active tab can join the sheet below it.
     return div().size_full().min_w(0).min_h(0).flex().flex_col().when(this.name !== "tabs", (el) => el.bg(t.background))
       // Esc with nothing left to close (the list has the keyboard, not a field) leaves full mode.
       .when(this.grown, (el) => el.on_key_down((e, cx) => {
         if (e.key === "escape" && !e.modifiers?.control && this.view.handle?.is_focused?.()) { closeFull(); cx.stop_propagation(); }
       }))
-      .child(this.view.render(cx));
+      .child(body);
   }
 
   close(cx) {

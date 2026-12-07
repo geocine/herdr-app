@@ -564,6 +564,12 @@ export default class GraphView extends View {
     return this.splitDetails() && this.tab !== "file";
   }
 
+  // The router dropped dead child views (the mod reloaded under them): mount them again.
+  revive(cx) {
+    this.syncDiff(cx, true);
+    if (this.previewProps && !this.previewView) this.previewView = cx.new(Preview, this.previewProps);
+  }
+
   // The shared Diff, made the first time it shows and given the shown commit when it's visible.
   syncDiff(cx, force = false) {
     if (!this.shown || !this.diffVisible()) return;

@@ -720,6 +720,11 @@ export default class FilesView extends View {
     if (cx) { this.reveal(rel, false, cx); cx.notify(); }
   }
 
+  // The router dropped dead child views (the mod reloaded under them): mount them again.
+  revive(cx) {
+    if (this.file) this.openFile(this.file, cx, false);
+  }
+
   // Shows a file in the detail page (Preview). cx: an event's or a task's (it may create the
   // Preview, which render can't).
   openFile(rel, cx, save = true) {

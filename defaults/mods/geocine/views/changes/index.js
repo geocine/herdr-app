@@ -402,6 +402,12 @@ export default class ChangesView extends View {
       onEditing: (on) => { this.editing = on; } };
   }
 
+  // The router dropped dead child views (the mod reloaded under them): mount them again.
+  revive(cx) {
+    this.diffKey = this.previewKey = null;
+    this.syncDetail(cx);
+  }
+
   // Mounts or updates the Diff and the Preview: from handlers and tasks only, never render.
   syncDetail(cx) {
     const dp = this.diffProps();
