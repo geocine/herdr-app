@@ -62,9 +62,10 @@ export default class Geocine extends View {
     // can't be drawn any more: drop them, draw without them once, and let the view mount
     // fresh ones.
     let body;
-    try { body = this.view.render(cx); }
+    try { body = this.view.render(cx); this.revived = 0; }
     catch (e) {
-      if (!/released and can no longer be mounted/.test(String(e?.message ?? e))) throw e;
+      // Three tries in a row: something else is wrong, so the error shows rather than a loop.
+      if (!/released and can no longer be mounted/.test(String(e?.message ?? e)) || (this.revived = (this.revived ?? 0) + 1) > 3) throw e;
       for (const k of Object.keys(this.view)) if (this.view[k]?.__entity) this.view[k] = null;
       cx.timer.after(0, (cx) => { this.view.revive?.(cx); cx.notify(); });
       body = div().size_full();

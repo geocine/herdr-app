@@ -10,13 +10,14 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar, Popup, v_virtual_list, VirtualListScrollHandle, h_resizable, resizable_panel } from "gpui-base";
 import { theme, settings, watchFolder, notify, home, layout, run, shared, setShared } from "herdr";
 import { SIZE, frame, header, subbar, row, iconButton, segmented, empty, textButton, badge, counts, ui } from "../../lib/ui.js";
-import { statusLetter, statusColor } from "../../lib/git.js";
+import { statusLetter, statusColor, forgetRepos } from "../../lib/git.js";
+import { discover, forgetFound, unsearched, mapLimit, AT_ONCE } from "../../lib/repos.js";
 import { location, slash, baseName } from "../../lib/where.js";
 import { iconFor } from "../../lib/icons.js";
 import { openFull, closeFull, inFull } from "../../lib/nav.js";
 import Preview from "../../lib/preview/index.js";
 import { listDirs, cheapMany, diskIndex, compare, PER_FOLDER, INDEX_DIRS, INDEX_PATHS } from "./disk.js";
-import { readGit, gitIndex, emptyGit, ancestors, dirOf, baseOf, within, NEW, MODIFIED, DELETED } from "./status.js";
+import { readGit, copyGit, mergeGit, gitIndex, emptyGit, ancestors, dirOf, baseOf, within, NEW, MODIFIED, DELETED } from "./status.js";
 import { search, searchSliced, words } from "./fuzzy.js";
 import { openExternal, revealExternal, revealLabel, copy, sendPath, sendTarget, terminalHere, native, relTo } from "./actions.js";
 import { rootKey, recall, remember, pref, setPref } from "./memory.js";
@@ -152,6 +153,8 @@ export default class FilesView extends View {
     this.hits = null; this.searchError = null; this.searchSeq++; this.searching = false;
     this.error = null; this.loading = false; this.queued = null; this.waiting = false; this.watched = null; this.dirty = false;
     this.lazy = new Set(); this.lazyWaiting = false;
+    // Repos inside the folder (folders, "/"-separated), each one's last git read, which to read again.
+    this.nestedDirs = []; this.gitParts = null; this.gitDirty = new Set();
     this.menu = null; this.file = null;
     this.scrollTo = this.cursor || null;
     if (this.query) { this.query = ""; this.input?.set_value(""); }
@@ -239,7 +242,7 @@ export default class FilesView extends View {
           if (first) cx.spawn(async (cx) => this.readAhead([], ["", ...this.folders], ctx, cx));
           return got;
         });
-        const [got, git] = await Promise.all([listing, withGit || !this.git.known ? readGit(ctx.root, ctx.on, ctx.base) : null]);
+        const [got, git] = await Promise.all([listing, withGit || !this.git.known ? this.readAllGit(ctx) : null]);
         if (!mine()) return;
         if (got.get("") instanceof Error) throw got.get("");
         if (!git) return;
@@ -262,6 +265,45 @@ export default class FilesView extends View {
         cx.notify();
       }
     });
+  }
+
+  // Git for the folder and every repo inside it (a parent of several projects, a repo holding
+  // others): found by one native walk (kept 30 s), read side by side, and shown as one set of
+  // marks. After a watch, only the repos it saw change are read again (gitDirty); the rest keep
+  // their last answer.
+  async readAllGit(ctx) {
+    const dirty = this.gitDirty, parts = this.gitParts?.ctx === ctx ? this.gitParts.map : new Map();
+    this.gitDirty = new Set();
+    const fresh = (d) => !dirty.size || dirty.has("*") || dirty.has(d) || !parts.has(d);
+    const inside = (d, dirs) => new Set(dirs.filter((x) => x.startsWith(`${d ? `${d}/` : ""}`) && x !== d).map((x) => (d ? x.slice(d.length + 1) : x)));
+    const read = (d, dirs) => (fresh(d)
+      ? readGit(d ? `${ctx.root}/${d}` : ctx.root, ctx.on, d ? { top: `${ctx.root}/${d}`, prefix: "" } : ctx.base, inside(d, dirs))
+      : Promise.resolve(parts.get(d)));
+    // The folder's own git starts at once (skipping the repos found last time), beside the
+    // search for repos inside: one repo alone waits for nothing new. A home folder or a drive
+    // isn't walked (too big).
+    const before = this.nestedDirs, own = read("", before);
+    const dirs = unsearched(ctx.root, ctx.on ? null : home()) ? [] : (await discover(ctx.root, ctx.on).catch(() => [])).filter(Boolean);
+    if (!this.current(ctx)) return emptyGit(true);
+    this.nestedDirs = dirs;
+    const all = await Promise.all([own, mapLimit(dirs, AT_ONCE, (d) => read(d, dirs))]).then(([o, rest]) => [o, ...rest]);
+    // Repos inside a repo found just now: its own read listed them as new folders; read again.
+    if (all[0]?.repo && before.join("|") !== dirs.join("|")) all[0] = await readGit(ctx.root, ctx.on, ctx.base, inside("", dirs));
+    const map = new Map(["", ...dirs].map((d, i) => [d, all[i]]));
+    this.gitParts = { ctx, map };
+    if (!dirs.length) return all[0];
+    const out = copyGit(all[0]);
+    out.known = true;
+    // Deepest last, so a repo in a repo merges after its parent (which skips its folder).
+    dirs.forEach((d, i) => mergeGit(out, all[i + 1], d));
+    return out;
+  }
+
+  // The repo a path is in: its top (a repo inside the folder, or the folder's own), for the
+  // Preview's git reads.
+  repoTopOf(rel) {
+    const d = (this.nestedDirs ?? []).filter((x) => rel === x || rel.startsWith(`${x}/`)).sort((a, b) => b.length - a.length)[0];
+    return d ? `${this.root}/${d}` : this.git.repo ? slash(this.git.top) : null;
   }
 
   // Lists folders (relative paths) into the tree's cache, in one process where that's possible.
@@ -345,8 +387,16 @@ export default class FilesView extends View {
       if (!shown && !this.unseen(rel)) shown = true;
       if (!inGit) { const d = dirOf(rel); if (!d || this.folders.has(d)) only.add(d); }
       // An ignored path changes no git mark; anything else (and git's own files) may.
-      // Outside a repo, only a new .git makes git worth asking.
-      if (!git && (inGit || !this.git.known || (this.git.repo && (!this.isIgnored(rel) || this.git.status.has(rel))))) git = true;
+      // Outside a repo, only a new .git or a repo inside makes git worth asking. Which repo the
+      // path is in is noted: only that one is read again.
+      const owner = this.nestedDirs?.filter((d) => rel === d || rel.startsWith(`${d}/`)).sort((a, b) => b.length - a.length)[0] ?? "";
+      const asks = inGit || !this.git.known || ((this.git.repo || owner) && (!this.isIgnored(rel) || this.git.status.has(rel)));
+      if (asks) {
+        git = true;
+        // A .git that came or went: the repos are looked for again, and all of them read.
+        if (/(^|\/)\.git$/.test(rel) && rel !== (owner ? `${owner}/.git` : ".git")) { forgetFound(); this.gitDirty.add("*"); }
+        else this.gitDirty.add(owner);
+      }
     }
     if (touched && this.index) {
       this.index.stale = true;
@@ -702,7 +752,7 @@ export default class FilesView extends View {
   // ── opening ──────────────────────────────────────────────────────────────────────────
   previewProps() {
     return {
-      on: this.on, root: this.root, path: this.file, rev: null, repoTop: this.git.repo ? slash(this.git.top) : null, wide: this.wide,
+      on: this.on, root: this.root, path: this.file, rev: null, repoTop: this.file ? this.repoTopOf(this.file) : this.git.repo ? slash(this.git.top) : null, wide: this.wide,
       statusView: this.p.full && !inFull() ? "files" : null,
       // A relative link in the preview (a markdown link to another file).
       onOpen: (rel, _rev, cx) => this.followLink(rel, cx),
@@ -964,6 +1014,15 @@ export default class FilesView extends View {
       .child(svg(ui("git-branch")).size(SIZE.icon - 2).flex_none().text_color(g.repo ? t.accent : t.dim));
     if (!this.root) return bar.child(div().text_color(t.dim).child("No folder"));
     if (!g.known) return bar.child(div().text_color(t.dim).child("Reading git…"));
+    // A folder holding repos (not one itself): how many, and their changes together.
+    if (!g.repo && !g.failed && this.nestedDirs.length) {
+      const c = g.counts.get("") ?? [0, 0, 0], lines = g.diff.get("") ?? [0, 0], total = c[0] + c[1] + c[2], n = this.nestedDirs.length;
+      return bar.child(div().min_w(0).flex_shrink(1).truncate().font_semibold().text_color(t.foreground).child(`${n} repo${n === 1 ? "" : "s"} inside`))
+        .child(div().flex_1())
+        .when(!total, (el) => el.child(div().flex_none().text_color(t.dim).child("clean")))
+        .when(total > 0, (el) => el.child(this.dots(t, c)))
+        .when(Boolean(lines[0] || lines[1]) && this.width >= 330, (el) => el.child(counts(t, lines[0], lines[1])));
+    }
     if (!g.repo || g.failed) return bar.child(div().min_w(0).truncate().text_color(t.dim).child(g.failed ? "Git can't read this folder" : g.missing ? "Git not found" : "Not a git repository"));
     const c = g.counts.get("") ?? [0, 0, 0], lines = g.diff.get("") ?? [0, 0], total = c[0] + c[1] + c[2];
     const upstream = b?.upstream ? (b.gone ? `${b.upstream} (gone)` : b.upstream) : b?.detached ? "" : "no upstream";
@@ -1002,7 +1061,7 @@ export default class FilesView extends View {
     if (this.searching && !rows.length) return ["Searching…"];
     if (this.view === "changed") {
       if (!g.known) return ["Reading git…"];
-      if (!g.repo) return [g.missing ? "Git not found" : "Not a git repository", null, "all"];
+      if (!g.repo && !this.nestedDirs.length) return [g.missing ? "Git not found" : "Not a git repository", null, "all"];
       if (g.failed) return ["Git can't read this folder", null, "all"];
       return rows.length ? null : g.rootUntracked ? ["This whole folder is new to git", null, "all"] : g.rootIgnored ? ["Git ignores this folder", null, "all"] : ["No changes", "The working tree is clean", "all"];
     }
@@ -1070,6 +1129,8 @@ export default class FilesView extends View {
     const changed = this.git.records;
     return [
       segmented(t, "files-view", [{ id: "all", label: "All" }, { id: "changed", label: changed ? `Changed ${changed}` : "Changed" }], this.view, (id, cx) => this.setView(id, cx)),
+      // Everything read again: the folders, the repos (found again too) and their marks.
+      iconButton(t, "files-refresh", "rotate-cw", (_e, cx) => { forgetFound(); forgetRepos(); this.gitDirty = new Set(); if (this.index) { this.index.stale = true; this.index.at = 0; } this.refresh(cx); cx.notify(); }, { disabled: !this.root }).tooltip("Refresh"),
       iconButton(t, "files-collapse", "fold-vertical", (_e, cx) => this.collapseAll(cx), { disabled: !this.folders.size && !(this.view === "changed" && !this.hits) }).tooltip("Collapse folders"),
       this.full
         ? iconButton(t, "files-shrink", "collapse", () => closeFull()).tooltip("Back to the side panel  Ctrl+Shift+Enter")

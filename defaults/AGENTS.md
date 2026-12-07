@@ -224,8 +224,13 @@ and the side panel's Files, Changes and Graph
 (`{ "mod": "geocine", "props": { "view": "tabs" | "files" | "changes" | "graph" } }`;
 `view: "full"` is full mode, an overlay with list and detail side by side).
 `mods/geocine/DESIGN.md` describes its parts. Mods can also import this fork's
-native helpers from `"geocine"` (`listDirs`, `walk`, `kinds`, `copyFile`; see
-`geocine.d.ts`): this computer's folders and files without starting a process. Add a layout by
+native helpers from `"geocine"` (`listDirs`, `walk`, `findRepos`, `kinds`, `blame`, `readText`,
+`copyFile`; see `geocine.d.ts`): this computer's folders and files without starting a process.
+Files, Changes and Graph also show the git repos inside the focused folder (a parent folder of
+several projects, or a repo holding others), three levels down: Files marks every repo's changes
+in one tree, Changes lists each repo with changes under its own row (stage, discard and commit act
+on that repo only; the commit box names its repo), and Graph lists them to pick one. Each panel's
+refresh button reads everything again, the repos too. Add a layout by
 writing a new file. The Files panel supports Windows folder paths with spaces,
 parentheses and apostrophes, and preserves Unicode file and folder names
 (including Chinese). Directory links expand as folders; their contents load

@@ -156,7 +156,8 @@ export async function loadStatus(cwd, on, top = null) {
 // Counts the lines of untracked entries (from loadStatus' `uncounted`), 32 files at a time.
 export async function countLines(entries, top, on) {
   for (let i = 0; i < entries.length; i += 32) {
-    await Promise.all(entries.slice(i, i + 32).map(async (e) => Object.assign(e, await lines(top, on, e.path))));
+    // rel: the path in its repo, when the list shows several repos (e.path then starts with the repo's folder).
+    await Promise.all(entries.slice(i, i + 32).map(async (e) => Object.assign(e, await lines(top, on, e.rel ?? e.path))));
   }
 }
 

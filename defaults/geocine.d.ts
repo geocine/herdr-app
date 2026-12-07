@@ -17,6 +17,11 @@ export function listDirs(paths: string[], limit?: number): Promise<({ path: stri
  *  `cut` names the limits that were reached. */
 export function walk(root: string, options?: { depth?: number; prune?: string[]; topPrune?: string[]; maxDirs?: number; maxFiles?: number }): Promise<{ dirs: string[]; files: string[]; cut: ("dirs" | "files")[] }>;
 
+/** The git repositories at and below `root`, "/"-separated relative paths ("" is root itself),
+ *  repos inside repos included. Folders `depth` (default 3) levels down at most; hidden folders,
+ *  names in `prune` and links aren't entered. At most `max` repos (500) and `maxDirs` folders read. */
+export function findRepos(root: string, options?: { depth?: number; prune?: string[]; max?: number; maxDirs?: number }): Promise<string[]>;
+
 /** Which of `rels` (relative to `root`) exist, and whether each is a folder ("d") or a file ("f"). */
 export function kinds(root: string, rels: string[]): Promise<[string, "d" | "f"][]>;
 

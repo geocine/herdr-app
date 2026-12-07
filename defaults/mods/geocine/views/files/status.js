@@ -81,8 +81,9 @@ function parseForced(stdout, git) {
 
 // git status --porcelain=v2 -z --branch --no-renames. Answers how many paths lay outside
 // git.prefix (a wrong prefix: read again without the cached one).
-function parseStatus(stdout, git) {
-  const map = (p) => (p.startsWith(git.prefix) ? p.slice(git.prefix.length).replace(/\/$/, "") : null);
+function parseStatus(stdout, git, skip) {
+  // skip: repos inside this one (folders), which git lists as untracked: shown as repos instead.
+  const map = (p) => { if (!p.startsWith(git.prefix)) return null; const r = p.slice(git.prefix.length).replace(/\/$/, ""); return skip?.has(r) ? undefined : r; };
   const up = (rel, fn) => { for (const d of [...ancestors(rel), ""]) fn(d); };
   const absent = new Set(), present = new Set();
   let outside = 0;
@@ -98,6 +99,7 @@ function parseStatus(stdout, git) {
       sub = fields[2]; worktree = fields[kind === "1" ? 5 : 6];
     } else continue;
     const rel = map(raw);
+    if (rel === undefined) continue;
     if (rel === null) { outside++; continue; }
     if (rel === "" && xy === "??") { git.rootUntracked = true; git.records++; git.counts.set("", [1, 0, 0]); continue; }
     if (!rel) continue;
@@ -138,9 +140,36 @@ export async function ignoresRoot(root, on) {
   return r?.code === 0 ? true : r?.code === 1 ? false : null;
 }
 
+// A copy whose maps and sets can take another repo's marks (mergeGit) without touching git's.
+export function copyGit(g) {
+  const out = { ...g };
+  for (const k of ["status", "files"]) out[k] = new Map(g[k]);
+  for (const k of ["untracked", "links", "maybeDirs", "gone", "unsure", "ignored", "forced"]) out[k] = new Set(g[k]);
+  for (const k of ["diff", "counts"]) out[k] = new Map([...g[k]].map(([rel, v]) => [rel, [...v]]));
+  return out;
+}
+
+// A repo inside the shown folder (at dir, "/"-separated) adds its marks to out: its paths
+// under dir, and its totals to dir's folders above it, as if one repo.
+export function mergeGit(out, inner, dir) {
+  if (!inner?.repo || inner.failed) return;
+  const at = (rel) => (rel ? `${dir}/${rel}` : dir), ups = [...ancestors(dir), ""];
+  for (const [rel, l] of inner.status) out.status.set(at(rel), stronger(out.status.get(at(rel)), l));
+  const all = inner.status.get("");
+  if (all) for (const d of ups) out.status.set(d, stronger(out.status.get(d), all));
+  for (const [rel, c] of inner.files) out.files.set(at(rel), c);
+  for (const k of ["untracked", "links", "maybeDirs", "gone", "unsure", "ignored", "forced"]) for (const rel of inner[k]) out[k].add(at(rel));
+  for (const k of ["counts", "diff"]) {
+    for (const [rel, v] of inner[k]) out[k].set(at(rel), [...v]);
+    const whole = inner[k].get("");
+    if (whole) for (const d of ups) { const v = out[k].get(d) ?? whole.map(() => 0); out[k].set(d, v.map((n, i) => n + whole[i])); }
+  }
+  out.records += inner.records;
+}
+
 // Everything git says about root. Outside a repo: { repo: false, known: true }. `base`: { top,
-// prefix } from an earlier read, which skips rev-parse.
-export async function readGit(root, on, base) {
+// prefix } from an earlier read, which skips rev-parse. skip: folders that are repos of their own.
+export async function readGit(root, on, base, skip = null) {
   const g = (args) => gitRead(args, root, { on });
   const out = emptyGit(true);
   let where = base, failed = false;
@@ -161,7 +190,7 @@ export async function readGit(root, on, base) {
     else if (ignoredList?.code === 0) parseIgnored(ignoredList.stdout, out);
     if (forcedList?.code === 0) parseForced(forcedList.stdout, out);
     if (r?.code !== 0) { failed = true; return; }
-    if (parseStatus(r.stdout, out) && base) { failed = true; return; }
+    if (parseStatus(r.stdout, out, skip) && base) { failed = true; return; }
     const unsure = [...out.unsure].slice(0, UNSURE);
     const maybe = [...out.maybeDirs].slice(0, MAYBE_DIRS);
     // Every untracked file is a "maybe" (a link to a folder looks like one): what each turned
@@ -180,7 +209,7 @@ export async function readGit(root, on, base) {
     for (const rel of maybe) if ((found.get(rel) ?? KINDS.get(key(rel))) === "d") out.links.add(rel);
   });
   const [, numstat] = await Promise.all([status, g(["diff", "HEAD", "--numstat", "-z", "--no-renames", "--", "."]).catch(() => null)]);
-  if (failed && base) return readGit(root, on);
+  if (failed && base) return readGit(root, on, null, skip);
   if (failed) { out.failed = true; return out; }
   if (numstat?.code === 0) parseNumstat(numstat.stdout, out);
   return out;

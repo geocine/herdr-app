@@ -1,85 +1,8 @@
 // Manygit: the repositories under a folder that isn't one itself, after github.com/rabeeh-ta/manygit.
 // Ported from rabeeh-ta/herdr-git-graph `repos.js` (MIT, (c) 2026 Rabeeh T A). See NOTICE.md.
-// The reference walks with `find`, which Windows doesn't have (its find.exe searches text): here a
-// folder on this computer is walked with Herdr's subfolders() and readTextFile(), and `find` is kept
-// for spaces on other (Unix) machines.
-import { exec, subfolders, readTextFile } from "herdr";
+// Finding them is lib/repos.js (shared with Changes and Files); here, each row's status.
 import { gitRead } from "../../lib/git.js";
-import { slash } from "../../lib/where.js";
-
-export const DEPTH = { min: 1, max: 5, default: 3 };
-// Never descended into: manygit's list, plus every hidden folder and macOS's Library.
-const PRUNE = ["node_modules", "vendor", "venv", "__pycache__", "dist", "build", "target", "site-packages", "Library", "$RECYCLE.BIN", "System Volume Information"];
-const MAX = 500;
-
-const norm = (p) => slash(p).replace(/\/+$/, "") || "/";
-const same = (a, b) => (/^[a-z]:/i.test(a) ? a.toLowerCase() === b.toLowerCase() : a === b);
-
-// A home folder, a drive or a folder above a home isn't searched: too big to walk. home: this
-// machine's, or null for another machine, whose usual places count instead.
-export function unsearched(cwd, home) {
-  const dir = norm(cwd);
-  if (dir === "/" || dir === "/root" || /^[a-z]:$/i.test(dir) || /^\/(home|Users)(\/[^/]+)?$/.test(dir) || /^[a-z]:\/Users(\/[^/]+)?$/i.test(dir)) return true;
-  if (!home) return false;
-  const h = norm(home);
-  return same(dir, h) || (/^[a-z]:/i.test(h) ? h.toLowerCase().startsWith(dir.toLowerCase() + "/") : h.startsWith(dir + "/"));
-}
-
-export const depthOf = (value) => (Number.isInteger(value) && value >= DEPTH.min && value <= DEPTH.max ? value : DEPTH.default);
-
-const isRepo = async (dir) => {
-  const head = await readTextFile(`${dir}/.git/HEAD`).catch(() => null);
-  if (head !== null && head !== undefined) return true;
-  const file = await readTextFile(`${dir}/.git`).catch(() => null);
-  return typeof file === "string" && file.startsWith("gitdir:");
-};
-
-const pruned = (name) => name.startsWith(".") || PRUNE.includes(name);
-
-// This computer: level by level, a repository's folder isn't descended into.
-async function walkHere(root, depth) {
-  const found = [];
-  let level = [root];
-  for (let d = 1; d <= depth && level.length && found.length < MAX; d++) {
-    const next = [];
-    for (const dir of level) {
-      let subs = [];
-      try { subs = subfolders(dir) ?? []; } catch { subs = []; }
-      for (const s of subs) {
-        const name = slash(s).split("/").pop();
-        if (!name || pruned(name)) continue;
-        next.push(/[\\/]/.test(s) ? norm(s) : `${dir}/${name}`);
-      }
-    }
-    const repos = await Promise.all(next.map((dir) => isRepo(dir)));
-    level = [];
-    next.forEach((dir, i) => (repos[i] ? found.push(dir) : level.push(dir)));
-  }
-  return found.slice(0, MAX);
-}
-
-// Another machine: one `find` walk. A repository `depth` folders down has its .git one further.
-export function findArgs(root, depth) {
-  return ["-H", root, "-mindepth", "1", "-maxdepth", String(depthOf(depth) + 1),
-    "(", "-name", ".git", "-print", "-prune", ")", "-o",
-    "(", "-type", "d", "(", "-name", ".*", ...PRUNE.flatMap((n) => ["-o", "-name", n]), ")", "-prune", ")"];
-}
-
-/** The repositories under root, grouped by the folder they sit in: [{ path, name, group }]. */
-export async function findRepos(root, on, depth) {
-  const base = norm(root);
-  let paths;
-  if (!on) paths = await walkHere(base, depthOf(depth));
-  else {
-    const r = await exec("find", findArgs(base, depth), { on }).catch(() => ({ stdout: "" }));
-    paths = [...new Set(r.stdout.split("\n").filter((l) => /\/\.git$/.test(l)).map((l) => l.replace(/\/\.git$/, "")))];
-  }
-  return paths.filter((p) => p.startsWith(base + "/")).slice(0, MAX).map((path) => {
-    const rel = path.slice(base.length + 1), cut = rel.lastIndexOf("/");
-    return { path, name: cut < 0 ? rel : rel.slice(cut + 1), group: cut < 0 ? "" : rel.slice(0, cut) };
-  }).sort((a, b) => (a.group === b.group ? a.name.localeCompare(b.name) : a.group.localeCompare(b.group)));
-}
-
+export { DEPTH, depthOf, unsearched, findRepos } from "../../lib/repos.js";
 // Everything a row shows, in one git call: manygit needs six to eight.
 const REPO_STATUS = ["status", "--porcelain=v2", "--branch", "-z", "--no-renames", "--untracked-files=normal"];
 

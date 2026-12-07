@@ -41,6 +41,17 @@ pub fn module() -> HostModule {
             };
             Ok(off_thread(move || walk(Path::new(&root), &opts)))
         })
+        .async_function("findRepos", |a| {
+            let root = a.get(0).map(from_host).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            let o = a.get(1).map(from_host).unwrap_or(Value::Null);
+            let opts = RepoSearch {
+                depth: o["depth"].as_u64().unwrap_or(3) as usize,
+                prune: names(&o["prune"]),
+                max: o["max"].as_u64().unwrap_or(500) as usize,
+                max_dirs: o["maxDirs"].as_u64().unwrap_or(20000) as usize,
+            };
+            Ok(off_thread(move || find_repos(Path::new(&root), &opts)))
+        })
         .async_function("kinds", |a| {
             let root = a.get(0).map(from_host).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
             let rels = strings(a.get(1));
@@ -232,6 +243,49 @@ fn walk(root: &Path, o: &WalkOptions) -> Result<Value, String> {
     }
     let cut: Vec<&str> = [(cut_dirs, "dirs"), (cut_files, "files")].into_iter().filter(|(c, _)| *c).map(|(_, n)| n).collect();
     Ok(json!({ "dirs": dirs, "files": files, "cut": cut }))
+}
+
+struct RepoSearch {
+    depth: usize,
+    prune: HashSet<String>,
+    max: usize,
+    max_dirs: usize,
+}
+
+/// The git repositories at and below root: ["" (root itself), "a", "a/b", ...], "/"-separated.
+/// A folder holding `.git` (a folder, or a file: a worktree or submodule) is one, and repos
+/// inside repos count too. Folders `depth` levels down at most; hidden folders, pruned names and
+/// links aren't entered; at most `max_dirs` folders read. Only folder listings: a few ms where
+/// the mod's walk took a process per level.
+fn find_repos(root: &Path, o: &RepoSearch) -> Result<Value, String> {
+    std::fs::read_dir(root).map_err(|e| format!("Cannot read this folder: {e}"))?;
+    let mut found: Vec<String> = Vec::new();
+    let mut queue: VecDeque<(PathBuf, String, usize)> = VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
+    let mut read = 0;
+    while let Some((dir, rel, level)) = queue.pop_front() {
+        if found.len() >= o.max || read >= o.max_dirs {
+            break;
+        }
+        read += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" {
+                found.push(rel.clone());
+                continue;
+            }
+            if level >= o.depth || name.starts_with('.') || o.prune.contains(&name.to_lowercase()) {
+                continue;
+            }
+            let Ok(t) = entry.file_type() else { continue };
+            if t.is_dir() && !t.is_symlink() {
+                queue.push_back((entry.path(), if rel.is_empty() { name } else { format!("{rel}/{name}") }, level + 1));
+            }
+        }
+    }
+    found.sort_by(|a, b| natural(a, b));
+    found.dedup();
+    Ok(json!(found))
 }
 
 /// Which of rels (relative to root) exist: [[rel, "d" | "f"]]; missing ones are left out.
@@ -440,6 +494,22 @@ mod tests {
         let shallow = walk(&d, &WalkOptions { depth: 1, max_files: 0, ..o }).unwrap();
         assert!(!shallow["dirs"].as_array().unwrap().iter().any(|x| x == "src/deep"));
         assert_eq!(shallow["cut"], json!(["files"]));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn find_repos_sees_nested_ones_and_skips_pruned_and_hidden() {
+        let d = scratch("repos");
+        for p in [".git", "api/.git", "api/vendor/lib/.git", "web/app/.git", "node_modules/pkg/.git", ".cache/x/.git", "docs", "a/b/c/d/.git"] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+        }
+        std::fs::create_dir_all(d.join("wt")).unwrap();
+        std::fs::write(d.join("wt/.git"), "gitdir: elsewhere").unwrap();
+        let o = RepoSearch { depth: 3, prune: names(&json!(["node_modules", "vendor"])), max: 500, max_dirs: 20000 };
+        assert_eq!(find_repos(&d, &o).unwrap(), json!(["", "api", "web/app", "wt"]), "a/b/c/d is 4 down");
+        assert_eq!(find_repos(&d, &RepoSearch { depth: 4, ..o }).unwrap(), json!(["", "a/b/c/d", "api", "web/app", "wt"]));
+        assert_eq!(find_repos(&d, &RepoSearch { depth: 0, prune: HashSet::new(), max: 500, max_dirs: 20000 }).unwrap(), json!([""]));
+        assert!(find_repos(&d.join("nope"), &RepoSearch { depth: 3, prune: HashSet::new(), max: 5, max_dirs: 5 }).is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

@@ -10,7 +10,8 @@ import { v_flex, h_flex, Scrollbar, v_virtual_list, VirtualListScrollHandle, Inp
 import { props, theme, settings, shared, setShared, watchFolder, home, notify, layout, panes, focused } from "herdr";
 import { SIZE, ui, monoFont, frame, header, subbar, segmented, iconButton, textButton, empty, row, section } from "../../lib/ui.js";
 import { location, baseName, slash } from "../../lib/where.js";
-import { gitRead, gitWrite } from "../../lib/git.js";
+import { gitRead, gitWrite, forgetRepos } from "../../lib/git.js";
+import { forgetFound } from "../../lib/repos.js";
 import { iconFor } from "../../lib/icons.js";
 import { openFull, closeFull } from "../../lib/nav.js";
 import Diff from "../../lib/diff/index.js";
@@ -739,7 +740,7 @@ export default class GraphView extends View {
     if (this.state === "ready") actions.push(iconButton(t, "graph-find", "search", (_e, cx) => (this.find ? this.closeFind(cx) : this.openFind(cx)), { on: Boolean(this.find) }));
     if (ready && this.remoteNames?.length > 0) actions.push(iconButton(t, "graph-fetch", "fetch", (_e, cx) => this.fetch(cx), { on: Boolean(this.fetching), disabled: Boolean(this.fetching) }));
     if (this.state === "workspace") actions.push(iconButton(t, "graph-fetch-all", "fetch", (_e, cx) => this.fetchEvery(cx), { on: Boolean(this.fetchAll), disabled: Boolean(this.fetchAll) }));
-    if (this.state !== "nofolder") actions.push(iconButton(t, "graph-refresh", "rotate-cw", (_e, cx) => { forgetDetails(); this.loadingDetails = null; this.diffStamp = (this.diffStamp ?? 0) + 1; this.syncDiff(cx, true); this.refresh(cx); if (this.state === "workspace") this.rescan(cx); cx.notify(); }));
+    if (this.state !== "nofolder") actions.push(iconButton(t, "graph-refresh", "rotate-cw", (_e, cx) => { forgetDetails(); forgetFound(); forgetRepos(); this.loadingDetails = null; this.diffStamp = (this.diffStamp ?? 0) + 1; this.syncDiff(cx, true); this.refresh(cx, true); if (this.state === "workspace") this.rescan(cx); cx.notify(); }).tooltip("Refresh"));
     if (this.state === "workspace" || (this.state === "norepo" && !this.skipped)) actions.push(iconButton(t, "graph-settings", "settings", () => openSettings()));
     actions.push(this.expandButton(t));
     const subtitle = this.state === "workspace" ? `${count(ws.repos.length, "repo")}${this.fetchAll ? ` · fetching ${this.fetchAll.done}/${this.fetchAll.total}` : ""}`
