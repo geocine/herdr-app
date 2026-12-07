@@ -39,6 +39,10 @@ Every view gets:
 - `wide`: `false` in the side panel (one page at a time). `true` in full mode (master and
   detail side by side, with a draggable split).
 - `full`: `true` in full mode.
+- bare: a panel copy is part of the layout's sheet, so `header()` draws no band or line of its
+  own and is 32 px, as tall as the pane headers beside it. Every copy but the full mode overlay
+  is; a layout block can say `"bare": false`. (Not a default prop in geocine.json: a copy's
+  localStorage is keyed by its props.)
 
 Side panel (narrow, about 300–600 px):
 
@@ -122,9 +126,12 @@ overview ruler), as file-preview does.
 
 Find in document: `Ctrl+F` / `/`, a match count, next and previous. In a code file it runs in
 the Editor (`EditorState.search`): matches highlighted in the text, the current one scrolled to.
-Zoom: 70–200%, per view in localStorage.
+Zoom: 70–200%, one for every copy (shared `geocine.preview.zoom`), kept across restarts. Code
+views scroll 3 rows past the last line (`scroll_beyond_last_line`), not half a view. Wrap
+switches in place, in the read view and the editor.
 
-Blame (`lib/preview/blame.js`): off until the history button turns it on (remembered). Then `git blame --porcelain` in the background once the file shows,
+Blame (`lib/preview/blame.js`): off until the history button turns it on (shared
+`geocine.preview.blame`: every copy follows, kept across restarts). Then `git blame --porcelain` in the background once the file shows,
 again only when its text or git status changes; never before the text is on screen. The cursor
 line gets a GitLens-like note (`EditorState.set_line_hints`); full mode adds a blame column (the
 history button hides or shows both), for files up to 1000 lines. Over 20000 lines: no blame. In

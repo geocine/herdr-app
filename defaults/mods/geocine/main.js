@@ -57,7 +57,8 @@ export default class Geocine extends View {
         cx.timer.after(0, (cx) => { this.view.openTarget?.(want, cx); this.view.handle?.focus?.(); cx.notify(); });
       }
     }
-    return div().size_full().min_w(0).min_h(0).flex().flex_col().bg(t.background)
+    // The tab bar sits on the layout's chrome, so the active tab can join the sheet below it.
+    return div().size_full().min_w(0).min_h(0).flex().flex_col().when(this.name !== "tabs", (el) => el.bg(t.background))
       // Esc with nothing left to close (the list has the keyboard, not a field) leaves full mode.
       .when(this.grown, (el) => el.on_key_down((e, cx) => {
         if (e.key === "escape" && !e.modifiers?.control && this.view.handle?.is_focused?.()) { closeFull(); cx.stop_propagation(); }

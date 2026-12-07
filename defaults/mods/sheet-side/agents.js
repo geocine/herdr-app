@@ -237,12 +237,33 @@ export class AgentList {
     return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
       .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
+      .on_hover((over, cx) => {
+        if (over) this.hovered = k.address;
+        else if (this.hovered === k.address) this.hovered = null;
+        cx.notify();
+      })
       .children(lines.map(line => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(line), el => el.border_l(1.5).border_color(t.input))
         .when(line === "└" || line === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
       .child(div().flex_1().min_w(0).truncate().text_color(k.address === shown ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+      .when(this.hovered === k.address, el => el.child(this.kill(t, k.address)))
       .child(mark(t, status, byPriority));
+  }
+
+  // HERDR FORK: a hovered helper's x ends it (and its own helpers).
+  kill(t, address) {
+    return div().id(`kill-${address}`).flex_none().p(2).mr(4).rounded(4).text_color(t.dim).cursor_pointer()
+      .hover(s => s.bg(t.hover).text_color(t.blocked)).tooltip("End this helper")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        run("terminal.kill", { terminal: address });
+        // The row goes away from under the pointer, and no hover-out comes.
+        this.hovered = null;
+        cx.notify();
+      })
+      .child(svg("mods/workspace-chrome/x.svg").size(12));
   }
 
   rows(t, rail) {

@@ -3,6 +3,7 @@
 // their own so the panels read as one tool. Colors come from theme() only, never hex.
 import { div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
+import { props } from "herdr";
 
 // Sizes (px at zoom 1). Change them here, not in a view.
 export const SIZE = {
@@ -57,7 +58,15 @@ export function segmented(t, id, options, chosen, onPick) {
 // A view's top bar: [back] icon title · subtitle ............ actions
 // back: a click handler (shows "←" and the label backLabel), or null.
 export function header(t, { id = "header", icon, title, subtitle, back, backLabel, actions = [] }) {
-  return h_flex().id(id).h(SIZE.header).flex_none().px(SIZE.pad).gap(6).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+  // A bare panel is part of the layout's sheet: no band of its own and no line under it, as
+  // tall as the pane headers beside it. Every panel copy is, unless its layout block says
+  // `bare: false`; the full mode overlay (view "full") is a dialog with its own frame. Not a
+  // prop in geocine.json: a copy's localStorage is keyed by its props, so a new one would
+  // lose what each panel remembers.
+  const p = props();
+  const bare = p?.bare ?? p?.view !== "full";
+  return h_flex().id(id).h(bare ? 32 : SIZE.header).flex_none().px(SIZE.pad).gap(6).items_center()
+    .when(!bare, el => el.bg(t.chrome).border_b(1).border_color(t.border))
     .when(Boolean(back), el => el.child(h_flex().id(`${id}-back`).h(SIZE.button).pl(4).pr(8).gap(4).flex_none().items_center().rounded(SIZE.radius).cursor_pointer()
       .text_size(SIZE.small).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop)
       .on_click((e, cx) => { cx.stop_propagation(); back(e, cx); })

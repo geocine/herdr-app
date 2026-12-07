@@ -1000,17 +1000,19 @@ export default class Settings extends View {
       .when(Boolean(this.machineError), (el) => el.child(div().text_size(12).text_color(t.blocked).child(this.machineError)))
       .when(Boolean(this.machineNotice), (el) => el.child(div().text_size(12).text_color(t.ansi2).child(this.machineNotice)))
       .child(h_flex().child(this.button(t, "st-m-add", "Add a machine", () => run("mod.open", { name: "machine-add" }))));
-    // geocine: the sidebar's Add machine button is a choice, off by default.
-    const sidebar = this.row(t, "Add machine in the sidebar", "A button under Settings in the sidebar. Off by default; this page always has it.",
+    // geocine: the earlier sidebar's (workspace-chrome) Add machine button is a choice, off by
+    // default. Layouts on that sidebar only: sheet-side's machine menu has its own.
+    const findFoot = (n) => (n?.id === "sidebar-footer" ? n : (n?.children ?? []).map(findFoot).find(Boolean));
+    const chrome = findFoot(layout())?.content?.mod === "workspace-chrome";
+    const sidebar = chrome ? [this.row(t, "Add machine in the sidebar", "A button under Settings in the sidebar. Off by default; this page always has it.",
       this.toggle(t, "st-m-sidebar", shared("sidebar.add_machine") === true, (_e, cx) => {
         const on = shared("sidebar.add_machine") !== true;
         setShared("sidebar.add_machine", on);
-        // The Geocine sidebar's footer makes room for the second row, or gives it back.
-        const findFoot = (n) => (n?.id === "sidebar-footer" ? n : (n?.children ?? []).map(findFoot).find(Boolean));
-        if (findFoot(layout())?.content?.mod === "workspace-chrome") run("layout.resize", { id: "sidebar-footer", px: on ? 69 : 45 });
+        // The footer makes room for the second row, or gives it back.
+        run("layout.resize", { id: "sidebar-footer", px: on ? 69 : 45 });
         cx.notify();
-      }));
-    return this.group(t, "Machines", [...rows, footer, sidebar], "Your computers, reached over ssh. Their terminals keep running when you disconnect.");
+      }))] : [];
+    return this.group(t, "Machines", [...rows, footer, ...sidebar],"Your computers, reached over ssh. Their terminals keep running when you disconnect.");
   }
 
   // Alerts ---------------------------------------------------------------

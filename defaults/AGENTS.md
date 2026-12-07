@@ -168,8 +168,8 @@ the highlighted line shows where it will land.
   records the starter as `parent` (see `terminals()`). Parent addresses use
   the app's machine names, or a bare ID for this computer, when they can be
   mapped; otherwise they stay as the core reported them. They belong to their
-  parent's tab without a pane; the default sidebar shows them (in the Geocine
-  layout's `agents` mod, hovering one shows an x that ends it with
+  parent's tab without a pane; the default sidebar shows them (in this fork,
+  hovering one in `sheet-side` or `agents` shows an x that ends it with
   `terminal.kill`),
   `terminal.peek` opens one, `terminal.keep` gives one a pane.
   When the shown space is on another machine, the peek's Keep button uses the
@@ -214,10 +214,10 @@ Herdr also ships `terminals` ("Terminals", with tabs in the title bar and
 a space picker) and `win98` ("Herdr 98", a desktop in the `win98` mod).
 This fork also ships `geocine` and opens it by default (a first start, and
 once for an install that was on `main`; `shared("geocine.default")` records
-that): Herdr's earlier window (`spaces`, `agents`, `workspace-chrome`) in
-Herdr's default look (graphite, paper; the green `geocine-dark` /
+that): `main`'s window and options (`sheet-side`, the sheet, `sheet-pane`)
+in Herdr's default look (graphite, paper; the green `geocine-dark` /
 `geocine-light` themes ship as choices), `ctrl-shift-b` folding the sidebar
-to its rail and back, as its fold button does (`geocine.sidebar`, in the
+as its button does (`geocine.sidebar`, in the
 `layout:geocine` keys section; `ctrl-b` too, except in a terminal, whose
 program gets it: tmux's prefix), and the `geocine` mod drawing the tab bar
 and the side panel's Files, Changes and Graph
