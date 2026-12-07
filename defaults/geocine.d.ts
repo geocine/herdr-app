@@ -19,8 +19,16 @@ export function walk(root: string, options?: { depth?: number; prune?: string[];
 
 /** The git repositories at and below `root`, "/"-separated relative paths ("" is root itself),
  *  repos inside repos included. Folders `depth` (default 3) levels down at most; hidden folders,
- *  names in `prune` and links aren't entered. At most `max` repos (500) and `maxDirs` folders read. */
-export function findRepos(root: string, options?: { depth?: number; prune?: string[]; max?: number; maxDirs?: number }): Promise<string[]>;
+ *  names in `prune` and links aren't entered. At most `max` repos (500) and `maxDirs` folders read.
+ *  With `times`: [rel, ms] pairs, ms when the repo's .git/index was last written (0 unknown). */
+export function findRepos(root: string, options?: { depth?: number; prune?: string[]; max?: number; maxDirs?: number; times?: false }): Promise<string[]>;
+export function findRepos(root: string, options: { depth?: number; prune?: string[]; max?: number; maxDirs?: number; times: true }): Promise<[string, number][]>;
+
+/** Whether each repo (`rels`, relative to `root`) has anything `git status` would show (staged,
+ *  edited or untracked files, ignored ones left out), read in this process without starting git
+ *  and without writing under .git. "unknown" (a submodule, an error): ask git. Only "clean" is
+ *  sure enough to skip git. */
+export function dirtyRepos(root: string, rels: string[]): Promise<[string, "clean" | "dirty" | "unknown"][]>;
 
 /** Which of `rels` (relative to `root`) exist, and whether each is a folder ("d") or a file ("f"). */
 export function kinds(root: string, rels: string[]): Promise<[string, "d" | "f"][]>;

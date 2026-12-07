@@ -1,6 +1,7 @@
 // Manygit: the repositories under a folder that isn't one itself, after github.com/rabeeh-ta/manygit.
 // Ported from rabeeh-ta/herdr-git-graph `repos.js` (MIT, (c) 2026 Rabeeh T A). See NOTICE.md.
 // Finding them is lib/repos.js (shared with Changes and Files); here, each row's status.
+import { readTextFile } from "herdr";
 import { gitRead } from "../../lib/git.js";
 export { DEPTH, depthOf, unsearched, findRepos } from "../../lib/repos.js";
 // Everything a row shows, in one git call: manygit needs six to eight.
@@ -32,7 +33,12 @@ export async function readRepo(path, on) {
   const r = await gitRead(REPO_STATUS, path, { on });
   if (r.code !== 0) return { error: (r.stderr || "git status failed").trim().split(/\r?\n/).pop() };
   const st = parseRepoStatus(r.stdout);
-  if (!st.upstream) st.hasRemote = Boolean((await gitRead(["remote"], path, { on })).stdout.trim());
+  // No upstream: does it have a remote at all? This computer: its .git/config says, without a
+  // second process (most repos in a big folder are local or unpushed branches).
+  if (!st.upstream) {
+    const config = on ? null : await readTextFile(`${path}/.git/config`).catch(() => null);
+    st.hasRemote = typeof config === "string" ? /^\s*\[remote\s+"/m.test(config) : Boolean((await gitRead(["remote"], path, { on })).stdout.trim());
+  }
   return st;
 }
 

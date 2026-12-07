@@ -169,8 +169,23 @@ export function mergeGit(out, inner, dir) {
 
 // Everything git says about root. Outside a repo: { repo: false, known: true }. `base`: { top,
 // prefix } from an earlier read, which skips rev-parse. skip: folders that are repos of their own.
-export async function readGit(root, on, base, skip = null) {
+// light: one of many repos read at once (a folder of projects): its status alone, and the
+// line counts only if it has changes; what it ignores is read when it next changes (a full read).
+export async function readGit(root, on, base, skip = null, light = false) {
   const g = (args) => gitRead(args, root, { on });
+  if (light && base) {
+    const out = emptyGit(true);
+    out.repo = true; out.top = base.top; out.prefix = base.prefix;
+    const r = await g(["status", "--porcelain=v2", "-z", "--branch", "--no-renames", "--untracked-files=normal", "--ignored=no", "--", "."]).catch(() => null);
+    if (r?.code !== 0) { out.failed = true; return out; }
+    parseStatus(r.stdout, out, skip);
+    if (/(^|\0)[12] /.test(r.stdout)) {
+      const numstat = await g(["diff", "HEAD", "--numstat", "-z", "--no-renames", "--", "."]).catch(() => null);
+      if (numstat?.code === 0) parseNumstat(numstat.stdout, out);
+    }
+    out.light = true;
+    return out;
+  }
   const out = emptyGit(true);
   let where = base, failed = false;
   if (!where) {

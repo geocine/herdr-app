@@ -224,8 +224,10 @@ and the side panel's Files, Changes and Graph
 (`{ "mod": "geocine", "props": { "view": "tabs" | "files" | "changes" | "graph" } }`;
 `view: "full"` is full mode, an overlay with list and detail side by side).
 `mods/geocine/DESIGN.md` describes its parts. Mods can also import this fork's
-native helpers from `"geocine"` (`listDirs`, `walk`, `findRepos`, `kinds`, `blame`, `readText`,
-`copyFile`; see `geocine.d.ts`): this computer's folders and files without starting a process.
+native helpers from `"geocine"` (`listDirs`, `walk`, `findRepos`, `dirtyRepos`, `kinds`, `blame`,
+`readText`, `copyFile`; see `geocine.d.ts`): this computer's folders and files without starting a
+process. `dirtyRepos` says which repos have anything `git status` would show, read in-process
+(gitoxide, read-only), so a folder of hundreds of repos runs git only for the changed ones.
 Files, Changes and Graph also show the git repos inside the focused folder (a parent folder of
 several projects, or a repo holding others), three levels down: Files marks every repo's changes
 in one tree, Changes lists each repo with changes under its own row (stage, discard and commit act

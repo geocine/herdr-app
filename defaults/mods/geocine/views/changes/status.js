@@ -99,13 +99,22 @@ function after(e, n) {
  * `top` (when known) lets cached untracked line counts fill in at once; `uncounted` lists the
  * untracked entries still to count (countLines).
  */
-export async function loadStatus(cwd, on, top = null) {
-  const [status, staged, unstaged] = await Promise.all([
-    read(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"], cwd, on),
-    // Without a commit yet, --cached shows everything staged (git diff's own rule).
-    read(["diff", "--cached", "--numstat", "-z", "-M"], cwd, on).catch(() => ""),
-    read(["diff", "--numstat", "-z"], cwd, on).catch(() => ""),
-  ]);
+export async function loadStatus(cwd, on, top = null, { light = false } = {}) {
+  // Without a commit yet, --cached shows everything staged (git diff's own rule).
+  const stagedDiff = () => read(["diff", "--cached", "--numstat", "-z", "-M"], cwd, on).catch(() => "");
+  const unstagedDiff = () => read(["diff", "--numstat", "-z"], cwd, on).catch(() => "");
+  const statusArgs = ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"];
+  let status, staged = "", unstaged = "";
+  if (light) {
+    // One of many repos: status alone (one process); the line counts only where it shows
+    // staged or edited files. Most repos in a big folder are clean: one process each.
+    status = await read(statusArgs, cwd, on);
+    const kinds = status.split("\0").filter(e => e[0] === "1" || e[0] === "2").map(e => e.slice(2, 4));
+    [staged, unstaged] = await Promise.all([
+      kinds.some(xy => xy[0] !== ".") ? stagedDiff() : "",
+      kinds.some(xy => xy[1] !== ".") ? unstagedDiff() : "",
+    ]);
+  } else [status, staged, unstaged] = await Promise.all([read(statusArgs, cwd, on), stagedDiff(), unstagedDiff()]);
   const stagedCounts = parseNumstat(staged), unstagedCounts = parseNumstat(unstaged);
   const sections = { conflicts: [], staged: [], unstaged: [], untracked: [] };
   const parts = status.split("\0");

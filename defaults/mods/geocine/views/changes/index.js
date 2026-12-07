@@ -16,7 +16,7 @@ import { theme, settings, watchFolder, layout, home } from "herdr";
 import { SIZE, ui, frame, header, subbar, iconButton, textButton, counts, badge, empty } from "../../lib/ui.js";
 import { repoOf, forgetRepos, statusColor, statusLetter } from "../../lib/git.js";
 import { location, locationKey, baseName, dirName, slash } from "../../lib/where.js";
-import { discover, unsearched, mapLimit, AT_ONCE } from "../../lib/repos.js";
+import { discover, unsearched, mapLimit, recentFirst, cleanRepos, AT_ONCE } from "../../lib/repos.js";
 import { iconFor } from "../../lib/icons.js";
 import { openFull, closeFull, inFull } from "../../lib/nav.js";
 import Diff from "../../lib/diff/index.js";
@@ -76,6 +76,8 @@ const label = (id) => SECTIONS.find(s => s.id === id)?.label ?? id;
 const isAll = (sel) => sel === "all" || sel?.section === "all";
 // Entries as git takes them: paths from their own repo's top.
 const own = (list) => list.map(e => ({ ...e, path: e.rel ?? e.path }));
+// A repo known clean without asking git (lib/repos.js cleanRepos): what loadStatus would say.
+const cleanStatus = () => ({ head: true, sha: null, branch: null, sections: { conflicts: [], staged: [], unstaged: [], untracked: [] }, total: 0, cut: false, uncounted: [] });
 const sumCounts = (d) => (d ? SECTIONS.reduce((n, s) => n + d.sections[s.id].length, 0) : 0);
 // What the list shows, as VS Code's Source Control: merge conflicts, then what is staged, then
 // every other change (edited and untracked files together, by path). Git's own sections stay
@@ -160,7 +162,8 @@ export default class ChangesView extends View {
     cx.timer.every(4000, (cx) => { if (this.on || !this.watched || this.stale) this.tick(cx); });
     // The slow check also looks for the repos again (one native walk): one made or removed
     // where no watch reaches.
-    cx.timer.every(30000, (cx) => this.tick(cx, { rescan: Boolean(this.ws) }));
+    // (A big folder is left to the watch, which sees a .git come or go: no walk every 30 s.)
+    cx.timer.every(30000, (cx) => this.tick(cx, { rescan: Boolean(this.ws) && this.ws.repos.length <= 100 }));
   }
 
   // Grown into full mode or back (main.js): the list and the detail re-lay out in place.
@@ -203,7 +206,7 @@ export default class ChangesView extends View {
     if (repos.length === 1 && repos[0].prefix) { root = repos[0].top; repos = [{ ...repos[0], prefix: "" }]; }
     for (const r of repos) r.low = r.prefix.toLowerCase();
     // Longest first: a path belongs to the deepest repo it is in.
-    return { root, repos, owners: [...repos].sort((a, b) => b.prefix.length - a.prefix.length) };
+    return { root, repos, owners: [...repos].sort((a, b) => b.prefix.length - a.prefix.length), found: rels };
   }
   ownerOf(rel) { return this.ws?.owners.find(r => rel.startsWith(r.low)) ?? null; }
   partOfTop(top) { for (const p of this.parts.values()) if (p.r.top === top) return p; return null; }
@@ -266,33 +269,43 @@ export default class ChangesView extends View {
             if (next.repos.map(r => r.prefix).join("|") !== ws.repos.map(r => r.prefix).join("|")) ws = next;
           }
         }
+        const many = ws.repos.length > 1;
         if (!loaded) {
-          // Every repo (a click, the slow check, another machine), or the ones a watch saw
-          // change and any not read yet.
-          const every = touchAll || (!dirty.size && !watchLook);
-          const targets = ws.repos.filter(r => every || dirty.has(r.prefix) || !this.parts.has(r.prefix) || this.parts.get(r.prefix).r.top !== r.top);
-          loaded = await mapLimit(targets, AT_ONCE, (r) => loadStatus(r.top, loc.on, r.top).then(d => [r, d], e => [r, { failed: e }]));
+          // Which repos are read: every one on a click (and on another machine, which has no
+          // watch); else those a watch saw change and any not read yet. One repo: the slow
+          // check reads it too. Many: the slow check reads only those showing changes (or an
+          // error); a clean one stays clean until its watch says otherwise (770 repos are 770
+          // processes, ~10 s on Windows).
+          const slow = !dirty.size && !watchLook;
+          const every = touchAll || (!many && slow);
+          const shows = (p) => Boolean(p.error) || sumCounts(p.data) > 0;
+          const targets = ws.repos.filter(r => {
+            const p = this.parts.get(r.prefix);
+            return every || !p || p.r.top !== r.top || dirty.has(r.prefix) || (slow && shows(p));
+          });
+          // Many: one process each (status; line counts only where there are changes), the
+          // most recently changed first, and the list fills in as they land.
+          // Many on this computer: which are clean is read natively first (2 s for 770 repos where
+          // git took 14); those need no git at all, the rest are read with it.
+          const clean = many && targets.length > AT_ONCE ? await cleanRepos(ws.root, targets.map(r => r.prefix), loc.on) : new Set();
+          if (ctx !== this.ctx) return;
+          const got = targets.filter(r => clean.has(r.prefix)).map(r => [r, cleanStatus()]);
+          const ordered = (many ? recentFirst(targets, ws.found) : targets).filter(r => !clean.has(r.prefix));
+          let shownAt = Date.now();
+          await mapLimit(ordered, AT_ONCE, async (r) => {
+            got.push(await loadStatus(r.top, loc.on, r.top, { light: many }).then(d => [r, d], e => [r, { failed: e }]));
+            if (many && ordered.length > AT_ONCE && Date.now() - shownAt > 250 && ctx === this.ctx) {
+              shownAt = Date.now();
+              this.publish(ws, got, [], new Set(), false, loc, cx, false);
+              cx.notify();
+            }
+          });
+          loaded = got;
           if (ctx !== this.ctx) return;
           // One repo alone: a failure shows as it always did (its list stays).
           if (ws.repos.length === 1 && loaded.length && "failed" in loaded[0][1]) throw loaded[0][1].failed;
         }
-        const parts = new Map();
-        for (const r of ws.repos) { const old = this.parts.get(r.prefix); if (old && old.r.top === r.top) parts.set(r.prefix, old); }
-        for (const [r, d] of loaded) {
-          if ("failed" in d) { parts.set(r.prefix, { ...(parts.get(r.prefix) ?? { r, repo: { ...r, branch: null, head: null }, data: null }), error: message(d.failed) }); continue; }
-          parts.set(r.prefix, { r, repo: { ...r, branch: d.branch, head: d.sha }, data: d, error: null });
-          if (d.uncounted.length) counting.push({ d, top: r.top });
-        }
-        const data = this.merge(ws, parts);
-        this.noteChanges(data, parts, touched, touchAll, cx);
-        this.ws = ws; this.parts = parts; this.multi = ws.repos.length > 1; this.on = loc.on;
-        this.repo = this.multi ? null : parts.get("")?.repo ?? null;
-        this.data = data; this.error = null; this.recheck = false; this.dataVersion++;
-        this.fixSelection();
-        this.syncDetail(cx);
-        this.watch(ws.root, cx);
-        const missing = new Set(ws.repos.filter(r => !this.ignores.has(r.prefix)).map(r => r.prefix));
-        if (missing.size) this.loadIgnored(cx, missing);
+        this.publish(ws, loaded, counting, touched, touchAll, loc, cx, true);
       } catch (e) {
         // The repo stays (its list and actions with it); the next refresh looks it up again.
         if (ctx === this.ctx) { this.error = message(e); this.recheck = true; }
@@ -311,6 +324,30 @@ export default class ChangesView extends View {
         if (ctx === this.ctx) { this.dataVersion++; cx.notify(); }
       }
     });
+  }
+
+  // Shows what was read: loaded [[repo, status]] over the repos read before. final: the whole
+  // read is in (what changed is worked out then, for the diffs; before, the list only fills in).
+  publish(ws, loaded, counting, touched, touchAll, loc, cx, final) {
+    const parts = new Map();
+    for (const r of ws.repos) { const old = this.parts.get(r.prefix); if (old && old.r.top === r.top) parts.set(r.prefix, old); }
+    for (const [r, d] of loaded) {
+      if ("failed" in d) { parts.set(r.prefix, { ...(parts.get(r.prefix) ?? { r, repo: { ...r, branch: null, head: null }, data: null }), error: message(d.failed) }); continue; }
+      parts.set(r.prefix, { r, repo: { ...r, branch: d.branch, head: d.sha }, data: d, error: null });
+      if (final && d.uncounted.length) counting.push({ d, top: r.top });
+    }
+    const data = this.merge(ws, parts);
+    if (final) this.noteChanges(data, parts, touched, touchAll, cx);
+    this.ws = ws; this.parts = parts; this.multi = ws.repos.length > 1; this.on = loc.on;
+    this.repo = this.multi ? null : parts.get("")?.repo ?? null;
+    this.data = data; this.error = null; this.recheck = false; this.dataVersion++;
+    this.fixSelection();
+    this.syncDetail(cx);
+    if (!final) return;
+    this.watch(ws.root, cx);
+    // What git ignores, for the watch to skip: one repo, at once. Many: a repo's list is read
+    // the first time its watch reports something (relevant()), not 770 processes up front.
+    if (!this.multi && !this.ignores.has("")) this.loadIgnored(cx, new Set([""]));
   }
 
   // After a repo first shows: the repos inside it (a parent repo holding others), one native
@@ -378,7 +415,8 @@ export default class ChangesView extends View {
     this.sigs = sigs;
     // Writes that changed nothing git shows may be a folder git ignores that is new since the
     // ignore list was read (a first `npm install`): read it again, at most every 5 s.
-    if (stray && Date.now() - this.ignoreAt > 5000) this.loadIgnored(cx);
+    // Many repos: only those whose lists were read already (the others read theirs on first word).
+    if (stray && Date.now() - this.ignoreAt > 5000) this.loadIgnored(cx, this.multi ? new Set(this.ignores.keys()) : null);
   }
 
   // What git ignores in each repo (or those in `which`, by prefix), for the watch to skip.
@@ -424,7 +462,8 @@ export default class ChangesView extends View {
         if (inner === ".git/info/exclude") rules.add(r.prefix);
         this.dirty.add(r.prefix); any = true; continue;
       }
-      if (this.ignored(r.prefix, inner)) continue;
+      if (!this.ignores.has(r.prefix)) rules.add(r.prefix);   // first word from this repo: its ignore list
+      else if (this.ignored(r.prefix, inner)) continue;
       if (inner === ".gitignore" || inner.endsWith("/.gitignore")) rules.add(r.prefix);
       this.touched.add(rel); this.dirty.add(r.prefix); any = true;
     }
@@ -496,19 +535,15 @@ export default class ChangesView extends View {
       if (this.wide && count) { items.push({ key: "all", kind: "all", size: SIZE.row + GAP }); rows.push("all"); }
       addGroups((id) => this.entries(id), "");
     } else {
-      const listed = new Set();
       for (const r of this.ws.repos) {
         const part = this.parts.get(r.prefix), d = part?.data, n = sumCounts(d);
         // A clean repo isn't listed (the header counts the repos); one that failed says so.
         if (!n && !part?.error) continue;
         let a = 0, x = 0;
         for (const s of SECTIONS) for (const e of d?.sections[s.id] ?? []) { a += e.adds; x += e.dels; }
-        // A repo inside another listed one sits under it.
-        // Under the listed repos it is in (a clean parent isn't listed: then its full path shows).
-        const outer = this.ws.repos.filter(o => listed.has(o.prefix) && o.prefix !== r.prefix && r.prefix.startsWith(o.prefix)), pad = outer.length * INDENT;
-        listed.add(r.prefix);
-        // Its name from the repo it is in ("inner" under gamma), or from the folder ("gamma").
-        const from = outer.reduce((l, o) => Math.max(l, o.prefix.length), 0), name = r.prefix ? r.prefix.slice(from, -1) : r.name;
+        // Every repo is a top-level row, a repo inside another too (named by its path,
+        // "gamma/inner"); its sections and files sit under it.
+        const pad = 0, name = r.prefix ? r.prefix.slice(0, -1) : r.name;
         items.push({ key: `r:${r.prefix}`, kind: "repo", part, n, adds: a, dels: x, pad, name, size: SIZE.row + GAP });
         rows.push({ section: "all", path: r.prefix });
         if (!d || this.folded.has(`repo:${r.prefix}`)) continue;
@@ -954,6 +989,9 @@ export default class ChangesView extends View {
     }
     const m = this.listModel();
     if (!m.count) {
+      // Several repos still being read: not "clean" yet.
+      const read = this.multi ? this.ws.repos.filter(r => this.parts.has(r.prefix)).length : 0;
+      if (this.multi && this.loading && read < this.ws.repos.length) return v_flex().size_full().child(empty(t, "Reading changes…", `${read} of ${this.ws.repos.length} repos`));
       return v_flex().size_full()
         .child(empty(t, "No changes", this.note && !this.note.error ? `${this.note.text} · working tree clean`
           : this.multi ? `Every repo is clean (${this.ws.repos.length})` : `Working tree clean${this.repo?.branch ? ` on ${this.repo.branch}` : ""}`));

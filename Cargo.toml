@@ -38,6 +38,8 @@ fancy-regex = "0.19"
 regex = "1"
 notify = "7"
 sha2 = "0.10"
+# HERDR FORK (geocine): fork_native's dirtyRepos (which repos of a big folder need git at all).
+gix = { version = "0.73", default-features = false, features = ["status"] }
 
 [[test]]
 name = "shot_pixels"

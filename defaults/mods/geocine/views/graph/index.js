@@ -11,7 +11,7 @@ import { props, theme, settings, shared, setShared, watchFolder, home, notify, l
 import { SIZE, ui, monoFont, frame, header, subbar, segmented, iconButton, textButton, empty, row, section } from "../../lib/ui.js";
 import { location, baseName, slash } from "../../lib/where.js";
 import { gitRead, gitWrite, forgetRepos } from "../../lib/git.js";
-import { forgetFound } from "../../lib/repos.js";
+import { forgetFound, AT_ONCE } from "../../lib/repos.js";
 import { iconFor } from "../../lib/icons.js";
 import { openFull, closeFull } from "../../lib/nav.js";
 import Diff from "../../lib/diff/index.js";
@@ -161,7 +161,11 @@ export default class GraphView extends View {
     if (!missed || this.hidden()) return;
     this.missed = null;
     if (missed === "full") this.refresh(cx, true);
-    else if (this.state === "workspace") this.rescan(cx);
+    else if (this.state === "workspace") {
+      // Watched: only the rows that changed while hidden.
+      if (this.watching === this.workspace?.root) { const list = [...(this.wsDirty ?? [])]; this.wsDirty = new Set(); if (list.length) this.rescan(cx, list); }
+      else this.rescan(cx);
+    }
     else if (missed === "status") this.refresh(cx, false);
     else this.poll(cx, true);
   }
@@ -287,7 +291,9 @@ export default class GraphView extends View {
   poll(cx, now = false) {
     if (this.loading || this.checking) return;
     const tick = now || ++this.ticks % 3 === 0;
-    if (this.state === "workspace") { if (tick) { if (this.hidden()) this.miss("poll"); else this.rescan(cx); } return; }
+    // The repo list: polled only where nothing watches it (another machine); here the watch reads
+    // the rows that change.
+    if (this.state === "workspace") { if (tick && this.watching !== this.workspace?.root) { if (this.hidden()) this.miss("poll"); else this.rescan(cx); } return; }
     if (!this.root || (this.state !== "ready" && this.state !== "empty")) return;
     if (this.watching && !this.on && !tick) return;
     if (!now && this.hidden()) { this.miss("poll"); return; }
@@ -314,14 +320,65 @@ export default class GraphView extends View {
     if (!same) this.reset();
     this.workspace = { root: cwd, depth, repos }; this.statuses = statuses; this.cwd = cwd; this.on = on; this.state = "workspace";
     cx.notify();
-    await pool(repos, 6, (repo) => this.readRepoStatus(repo.path, on, stale, cx));
+    if (!on) this.watchWorkspace(cwd, cx);
+    // A first look reads every row; back on the list, rows not read yet and those that showed
+    // changes or an error (the ones likely touched meanwhile). A refresh click reads all (rescan).
+    const stale0 = (st) => !st || st.error || st.dirty || st.ahead;
+    await pool(repos.filter((r) => !same || stale0(statuses.get(r.path))), AT_ONCE, (repo) => this.readRepoStatus(repo.path, on, stale, cx));
   }
 
-  rescan(cx) {
+  // Every row read again (a refresh click; another machine's list, polled). One pass at a time.
+  rescan(cx, paths = null) {
     const ws = this.workspace;
-    if (!ws) return;
-    const root = ws.root, on = this.on;
-    cx.spawn((cx) => pool(ws.repos, 6, (r) => this.readRepoStatus(r.path, on, () => this.workspace?.root !== root, cx)));
+    if (!ws || (this.rescanning && !paths)) return;
+    const root = ws.root, on = this.on, list = paths ?? ws.repos.map((r) => r.path);
+    if (!paths) this.rescanning = true;
+    cx.spawn(async (cx) => {
+      try { await pool(list, AT_ONCE, (path) => this.readRepoStatus(path, on, () => this.workspace?.root !== root, cx)); }
+      finally { if (!paths) this.rescanning = false; }
+    });
+  }
+
+  // The list on this computer: one watch on the folder; a repo with something written in it
+  // (not .git's objects or logs) has its row read again, half a second after a burst. No poll
+  // of every repo: a folder of 770 repos would never stop reading. A fetch, a commit, a stage
+  // write under its .git and count too.
+  watchWorkspace(root, cx) {
+    if (this.watching === root) return;
+    this.watching = root;
+    const token = this.watchToken, base = `${slash(root).replace(/\/+$/, "")}/`.toLowerCase();
+    let settling = false;
+    this.wsDirty = new Set();
+    cx.spawn(async (cx) => {
+      try {
+        while (token === this.watchToken && this.workspace?.root === root) {
+          const paths = (await watchFolder(root)).map((p) => slash(p).replace(/^\/\/\?\//, ""));
+          const ws = this.workspace;
+          if (token !== this.watchToken || ws?.root !== root) return;
+          ws.byRel ??= new Map(ws.repos.map((r) => [slash(r.path).toLowerCase().slice(base.length), r.path]));
+          for (const p of paths) {
+            const low = p.toLowerCase();
+            if (!low.startsWith(base) || /\/\.git\/(objects|logs|lfs|hooks)(\/|$)|\.lock$/.test(low)) continue;
+            // The deepest repo it is in: up its folders.
+            for (let rel = low.slice(base.length); rel; rel = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "") {
+              const hit = ws.byRel.get(rel);
+              if (hit) { this.wsDirty.add(hit); break; }
+            }
+          }
+          if (!this.wsDirty.size || settling) continue;
+          settling = true;
+          cx.timer.after(500, (cx) => {
+            settling = false;
+            if (token !== this.watchToken || this.workspace?.root !== root) return;
+            // Hidden: kept for when it shows (catchUp).
+            if (this.hidden()) { this.miss("poll"); return; }
+            const list = [...this.wsDirty];
+            this.wsDirty = new Set();
+            this.rescan(cx, list);
+          });
+        }
+      } catch { if (token === this.watchToken) this.watching = null; }
+    });
   }
 
   async readRepoStatus(path, on, stale, cx) {
@@ -812,20 +869,40 @@ export default class GraphView extends View {
   }
 
   // Manygit's list: grouped by folder, each row its branch, uncommitted changes and upstream.
+  // A virtual list: only the rows on screen are drawn (a folder of 770 repos drew every row each
+  // frame and ran past the script's time limit). Group headings and rows are one height.
   workspaceList(t) {
-    const repos = this.workspace.repos, grouped = repos.some((r) => r.group), out = [];
-    repos.forEach((r, i) => {
-      if (grouped && r.group !== repos[i - 1]?.group) out.push(section(t, `graph-group-${i}`, r.group ? `${r.group}/` : "./"));
-      out.push(this.repoRow(r, i, grouped, t));
-    });
-    return v_flex().id("graph-repos").flex_1().min_h(0).py(4).overflow_y_scrollbar().children(out);
+    const ws = this.workspace;
+    if (ws.items?.repos !== ws.repos) {
+      const repos = ws.repos, grouped = repos.some((r) => r.group), list = [];
+      repos.forEach((r, i) => {
+        if (grouped && r.group !== repos[i - 1]?.group) list.push({ key: `g${i}`, group: r.group ? `${r.group}/` : "./" });
+        list.push({ key: `r${i}`, r, i, grouped });
+      });
+      ws.items = { repos, list };
+    }
+    const items = ws.items.list;
+    return div().id("graph-repos").flex_1().min_h(0).relative().py(4)
+      .child(v_virtual_list("graph-repo-rows", items.length, SIZE.row, (i) => items[i]?.key ?? `x${i}`, (range) => {
+        const out = [];
+        for (let k = range.start; k < range.end; k++) {
+          const it = items[k];
+          if (it) out.push(it.group !== undefined ? section(t, `graph-group-${it.key}`, it.group) : this.repoRow(it.r, it.i, it.grouped, t));
+        }
+        return out;
+      })
+        // Rows of a virtual list can't hold their own handlers: the list reports the row's key.
+        .on_item_click((key, cx) => { const it = ws.items.list.find((x) => x.key === key); if (it?.r) this.openRepo(it.r.path, cx); })
+        .on_item_secondary_click((key, _e, cx) => { const it = ws.items.list.find((x) => x.key === key); if (it?.r) this.repoMenu(it.r, cx); })
+        .size_full())
+      .child(Scrollbar.vertical("graph-repo-rows").viewport_from_layout().absolute().inset_0());
   }
 
   repoRow(r, i, indent, t) {
     const st = this.statuses.get(r.path), sync = syncOf(st), here = r.path === this.opened;
     const color = { loading: t.dim, error: t.ansi1, unpushed: t.ansi3, gone: t.ansi1, local: t.dim }[sync.kind] ?? t.dim;
     const branch = st && !st.error ? (st.detached ? "detached" : st.branch) : null;
-    return row(t, `graph-repo-${i}`, { selected: here, depth: indent ? 1 : 0, onClick: (_e, cx) => this.openRepo(r.path, cx), onRight: (_e, cx) => this.repoMenu(r, cx) })
+    return row(t, `graph-repo-${i}`, { selected: here, depth: indent ? 1 : 0 })
       .child(image(iconFor(r.name, true)).size(SIZE.icon + 1).flex_none())
       .child(div().min_w(0).truncate().text_color(here ? t.accent : t.foreground).child(r.name))
       .child(h_flex().flex_none().gap(5).items_center().text_size(SIZE.small)

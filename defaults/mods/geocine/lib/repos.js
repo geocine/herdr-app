@@ -10,7 +10,9 @@ import { slash } from "./where.js";
 export const DEPTH = { min: 1, max: 5, default: 3 };
 // Never descended into: manygit's list, plus every hidden folder and macOS's Library.
 export const PRUNE = ["node_modules", "vendor", "venv", "__pycache__", "dist", "build", "target", "site-packages", "Library", "$RECYCLE.BIN", "System Volume Information"];
-const MAX = 500;
+// A folder of hundreds of projects is normal (a clone of every repo of an org): the walk is
+// native and cheap; the cost is one git read per repo, done as they are needed.
+const MAX = 3000, MAX_DIRS = 150000;
 
 const norm = (p) => slash(p).replace(/\/+$/, "") || "/";
 const same = (a, b) => (/^[a-z]:/i.test(a) ? a.toLowerCase() === b.toLowerCase() : a === b);
@@ -46,26 +48,51 @@ export async function mapLimit(items, n, fn) {
   }));
   return out;
 }
-export const AT_ONCE = 6;
+// Git reads side by side: a process start costs ~12 ms on Windows, so more than one core helps;
+// past ~10 nothing more is gained (measured over 770 repos).
+export const AT_ONCE = 10;
+
+/** items with a `prefix` ("dir/" or ""), most recently changed first, by discover's times. */
+export function recentFirst(items, rels) {
+  const at = (r) => rels?.times?.get(r.prefix.replace(/\/$/, "")) ?? 0;
+  return [...items].sort((a, b) => at(b) - at(a));
+}
+
+/** Of these repos (prefixes "dir/" or "", under root), the ones that are clean: nothing git
+ *  status would show. This computer only (one native read, ~3 ms a repo, side by side); another
+ *  machine: none known (all are read with git). A repo gitoxide can't read isn't in the set. */
+export async function cleanRepos(root, prefixes, on) {
+  if (on || !prefixes.length) return new Set();
+  const rels = prefixes.map((p) => p.replace(/\/$/, ""));
+  const states = await native.dirtyRepos(norm(root), rels).catch(() => []);
+  return new Set(states.filter(([, s]) => s === "clean").map(([rel]) => (rel ? `${rel}/` : "")));
+}
 
 const cache = new Map();   // JSON [on, root, depth] -> { at, p: Promise<rels> }
 export function forgetFound() { cache.clear(); }
 
 /** The repositories at and below root, as paths relative to it ("" root itself), sorted.
- *  fresh: look again rather than answer from what was found a moment ago. */
+ *  fresh: look again rather than answer from what was found a moment ago. On this computer the
+ *  answer also carries `times`: rel -> ms its .git/index was last written (recent ones first is
+ *  the order to read them in: where changes most likely are). */
 export function discover(root, on, depth, fresh = false) {
   const base = norm(root), d = depthOf(depth), key = JSON.stringify([on ?? null, base, d]), hit = cache.get(key);
   if (hit && !fresh && Date.now() - hit.at < KEEP) return hit.p;
   if (cache.size > 32) cache.clear();
   const p = (async () => {
-    let rels;
-    if (!on) rels = await native.findRepos(base, { depth: d, prune: PRUNE, max: MAX });
+    let rels, times = new Map();
+    if (!on) {
+      const found = await native.findRepos(base, { depth: d, prune: PRUNE, max: MAX, maxDirs: MAX_DIRS, times: true });
+      times = new Map(found); rels = found.map(([rel]) => rel);
+    }
     else {
       const r = await exec("find", findArgs(base, d), { on }).catch(() => ({ stdout: "" }));
       rels = r.stdout.split("\n").map((l) => l.trim()).filter((l) => /\/\.git$/.test(l)).map((l) => l.slice(0, -5))
         .map((p) => (p === base ? "" : p.startsWith(base + "/") ? p.slice(base.length + 1) : null)).filter((p) => p !== null);
     }
-    return [...new Set(rels)].slice(0, MAX).sort((a, b) => (a === "" ? -1 : b === "" ? 1 : a.localeCompare(b)));
+    const out = [...new Set(rels)].slice(0, MAX).sort((a, b) => (a === "" ? -1 : b === "" ? 1 : a.localeCompare(b)));
+    out.times = times;
+    return out;
   })();
   p.catch(() => { if (cache.get(key)?.p === p) cache.delete(key); });
   cache.set(key, { at: Date.now(), p });

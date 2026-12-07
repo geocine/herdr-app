@@ -49,8 +49,14 @@ pub fn module() -> HostModule {
                 prune: names(&o["prune"]),
                 max: o["max"].as_u64().unwrap_or(500) as usize,
                 max_dirs: o["maxDirs"].as_u64().unwrap_or(20000) as usize,
+                times: o["times"].as_bool().unwrap_or(false),
             };
             Ok(off_thread(move || find_repos(Path::new(&root), &opts)))
+        })
+        .async_function("dirtyRepos", |a| {
+            let root = a.get(0).map(from_host).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+            let rels = strings(a.get(1));
+            Ok(off_thread(move || Ok(dirty_repos(Path::new(&root), &rels))))
         })
         .async_function("kinds", |a| {
             let root = a.get(0).map(from_host).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
@@ -250,6 +256,7 @@ struct RepoSearch {
     prune: HashSet<String>,
     max: usize,
     max_dirs: usize,
+    times: bool,
 }
 
 /// The git repositories at and below root: ["" (root itself), "a", "a/b", ...], "/"-separated.
@@ -285,7 +292,64 @@ fn find_repos(root: &Path, o: &RepoSearch) -> Result<Value, String> {
     }
     found.sort_by(|a, b| natural(a, b));
     found.dedup();
-    Ok(json!(found))
+    if !o.times {
+        return Ok(json!(found));
+    }
+    // With times: [[rel, ms]], when the repo last changed as git keeps it (its .git/index
+    // written: a stage, a commit, a checkout); a worktree's .git file stands in. 0: unknown.
+    let stamp = |rel: &str| -> u64 {
+        let git = root.join(rel).join(".git");
+        let index = if git.is_dir() { git.join("index") } else { git };
+        std::fs::metadata(index)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64)
+    };
+    Ok(Value::Array(found.iter().map(|rel| json!([rel, stamp(rel)])).collect()))
+}
+
+/// Whether each repo (rels, relative to root) has anything `git status` would show: staged,
+/// edited, deleted or untracked-and-not-ignored files. [[rel, "clean" | "dirty" | "unknown"]].
+/// Read with gitoxide in this process, several repos side by side: a folder of 770 repos in
+/// ~2 s where a `git status` each took ~14 s (a process start is ~12 ms on Windows). Reads
+/// only: nothing is written under .git (no index refresh, no lock). "unknown" (a submodule,
+/// an error, a format it can't read) means: ask git. Only "clean" is trusted, so a mistake
+/// costs a git read, never a hidden change.
+fn dirty_repos(root: &Path, rels: &[String]) -> Value {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    let next = AtomicUsize::new(0);
+    let out: Vec<std::sync::Mutex<&'static str>> = rels.iter().map(|_| std::sync::Mutex::new("unknown")).collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8).min(rels.len().max(1));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, AtomicOrdering::Relaxed);
+                let Some(rel) = rels.get(i) else { break };
+                let state = match repo_dirty(&root.join(rel)) {
+                    Ok(true) => "dirty",
+                    Ok(false) => "clean",
+                    Err(_) => "unknown",
+                };
+                *out[i].lock().unwrap() = state;
+            });
+        }
+    });
+    Value::Array(rels.iter().zip(out).map(|(rel, s)| json!([rel, s.into_inner().unwrap()])).collect())
+}
+
+fn repo_dirty(path: &Path) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let repo = gix::open(path)?;
+    let mut items = repo
+        .status(gix::progress::Discard)?
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .index_worktree_rewrites(None)
+        .into_iter(None)?;
+    // The first thing it finds settles it; an error item (a submodule it can't read) is unknown.
+    match items.next() {
+        Some(item) => item.map(|_| true).map_err(Into::into),
+        None => Ok(false),
+    }
 }
 
 /// Which of rels (relative to root) exist: [[rel, "d" | "f"]]; missing ones are left out.
@@ -505,12 +569,45 @@ mod tests {
         }
         std::fs::create_dir_all(d.join("wt")).unwrap();
         std::fs::write(d.join("wt/.git"), "gitdir: elsewhere").unwrap();
-        let o = RepoSearch { depth: 3, prune: names(&json!(["node_modules", "vendor"])), max: 500, max_dirs: 20000 };
+        let o = RepoSearch { depth: 3, prune: names(&json!(["node_modules", "vendor"])), max: 500, max_dirs: 20000, times: false };
         assert_eq!(find_repos(&d, &o).unwrap(), json!(["", "api", "web/app", "wt"]), "a/b/c/d is 4 down");
         assert_eq!(find_repos(&d, &RepoSearch { depth: 4, ..o }).unwrap(), json!(["", "a/b/c/d", "api", "web/app", "wt"]));
-        assert_eq!(find_repos(&d, &RepoSearch { depth: 0, prune: HashSet::new(), max: 500, max_dirs: 20000 }).unwrap(), json!([""]));
-        assert!(find_repos(&d.join("nope"), &RepoSearch { depth: 3, prune: HashSet::new(), max: 5, max_dirs: 5 }).is_err());
+        assert_eq!(find_repos(&d, &RepoSearch { depth: 0, prune: HashSet::new(), max: 500, max_dirs: 20000, times: false }).unwrap(), json!([""]));
+        let timed = find_repos(&d, &RepoSearch { depth: 3, prune: names(&json!(["node_modules", "vendor"])), max: 500, max_dirs: 20000, times: true }).unwrap();
+        assert_eq!(timed.as_array().unwrap().iter().map(|p| p[0].clone()).collect::<Vec<_>>(), vec![json!(""), json!("api"), json!("web/app"), json!("wt")]);
+        assert!(find_repos(&d.join("nope"), &RepoSearch { depth: 3, prune: HashSet::new(), max: 5, max_dirs: 5, times: false }).is_err());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn dirty_repos_matches_what_git_status_shows() {
+        let d = scratch("dirty");
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false"]).args(args).current_dir(dir).output().map(|o| o.status.success()).unwrap_or(false);
+            assert!(ok, "git {args:?}");
+        };
+        for name in ["clean", "edited", "new", "ignored", "staged"] {
+            let r = d.join(name);
+            std::fs::create_dir_all(r.join("src")).unwrap();
+            git(&r, &["init", "-q"]);
+            std::fs::write(r.join(".gitignore"), "out/\n").unwrap();
+            std::fs::write(r.join("src/a.txt"), "one\n").unwrap();
+            git(&r, &["add", "-A"]);
+            git(&r, &["commit", "-qm", "init"]);
+        }
+        std::fs::write(d.join("edited/src/a.txt"), "two, longer\n").unwrap();
+        std::fs::write(d.join("new/b.txt"), "new\n").unwrap();
+        std::fs::create_dir_all(d.join("ignored/out")).unwrap();
+        std::fs::write(d.join("ignored/out/build.js"), "x\n").unwrap();
+        std::fs::write(d.join("staged/src/a.txt"), "staged change\n").unwrap();
+        git(&d.join("staged"), &["add", "src/a.txt"]);
+        std::fs::create_dir_all(d.join("plain")).unwrap();
+        let rels: Vec<String> = ["clean", "edited", "new", "ignored", "staged", "plain"].map(String::from).to_vec();
+        assert_eq!(
+            dirty_repos(&d, &rels),
+            json!([["clean", "clean"], ["edited", "dirty"], ["new", "dirty"], ["ignored", "clean"], ["staged", "dirty"], ["plain", "unknown"]])
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
