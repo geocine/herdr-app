@@ -15,6 +15,8 @@
 # folder report (OSC 9;9) to ~/.bashrc when it isn't there.
 #
 # HERDR_FORK_URL downloads from elsewhere (a folder, for tests: file:///C:/...);
+# HERDR_CLOSE=yes|no answers, without asking, whether a running Herdr may be closed
+# when its core can't be swapped live (Windows refusing to run it from PowerShell).
 # HERDR_INSTALL_ROOT installs into another folder than %LOCALAPPDATA%\Programs
 # and then leaves PATH, the Start menu and Git Bash alone (tests).
 
@@ -84,6 +86,24 @@ function Remove-Aside($file) {
     }
 }
 
+# This install's own processes, by where their exe is: never another copy of Herdr.
+function Get-Ours($names, $dir) {
+    Get-Process $names -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$dir\", [StringComparison]::OrdinalIgnoreCase) }
+}
+
+# Closes this install's Herdr: the window asked to close (it saves what it has), then the core
+# stopped. Its terminals end with it and are brought back on the next start.
+function Stop-Herdr {
+    foreach ($p in Get-Ours "herdr-app" $appDir) { [void]$p.CloseMainWindow() }
+    $until = (Get-Date).AddSeconds(10)
+    while ((Get-Ours "herdr-app" $appDir) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 250 }
+    Get-Ours "herdr-app" $appDir | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Ours "herdr-core", "hc", "OpenConsole" $coreDir | Stop-Process -Force -ErrorAction SilentlyContinue
+    $until = (Get-Date).AddSeconds(10)
+    while ((Get-Ours "herdr-app", "herdr-core", "hc", "OpenConsole" $root) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 250 }
+    Write-Host "Herdr closed."
+}
+
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "herdr-fork-install-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
@@ -127,26 +147,45 @@ try {
     $core = Join-Path $coreDir "herdr-core.exe"
     $hc = Join-Path $coreDir "hc.exe"
     $swapped = $false
-    if ((Test-Path $core) -and $runs) {
+    if (Test-Path $core) {
         # Swapped the planned way, so its terminals keep running.
         # Refused when the core there is newer than the fork's: the fork needs rebuilding on it.
         # Continue: Windows PowerShell turns a program's stderr into errors.
         try {
             $said = & { $ErrorActionPreference = "Continue"; & $core update --from $new 2>&1 | Out-String }
-            if ($LASTEXITCODE) { Fail "replacing $core with the fork's $version failed: $($said.Trim())" }
-            $swapped = $true
-            Write-Host "herdr-core updated to $version (fork)."
-        } catch [System.Management.Automation.ApplicationFailedException] {
-            Write-Warning "Windows would not run the installed core to swap it; replacing its file instead."
-        }
+            if ($LASTEXITCODE -and $runs) { Fail "replacing $core with the fork's $version failed: $($said.Trim())" }
+            if (-not $LASTEXITCODE) { $swapped = $true; Write-Host "herdr-core updated to $version (fork)." }
+        } catch [System.Management.Automation.ApplicationFailedException] { }
     }
     if (-not $swapped) {
-        # A running exe can be renamed but not overwritten: the old one steps aside and keeps
-        # running until Herdr restarts its core; it is cleaned up on the next install.
         $had = Test-Path $core
+        # Without the live swap, a running core keeps its files. With the person's OK, Herdr
+        # closes; its terminals come back when it opens again, as after a reboot.
+        $stopped = $false
+        if ($had -and (Get-Ours "herdr-core", "hc" $coreDir)) {
+            Write-Host ""
+            Write-Host "Herdr is running, and Windows won't let this installer swap its core live."
+            Write-Host "To finish, Herdr and its core close now. Your terminals come back when you open"
+            Write-Host "Herdr again, in their folders, and agents resume their conversations."
+            # HERDR_CLOSE=yes|no answers for scripts; nobody to ask means no.
+            $answer = if ($env:HERDR_CLOSE) { $env:HERDR_CLOSE }
+                elseif ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) { Read-Host "Close Herdr now? [Y/n]" }
+                else { "n" }
+            if ($answer -match "^\s*n") { Write-Host "Left running: the new core starts with Herdr's next restart." }
+            if ($answer -notmatch "^\s*n") { Stop-Herdr; $stopped = $true }
+        }
+        # A file still running can be renamed but not overwritten: it steps aside and keeps
+        # running until Herdr restarts its core; the next install cleans it up.
         foreach ($f in $core, $hc) { Remove-Aside $f }
-        Copy-Item -Recurse -Force "$tmp\core\herdr-core.exe", "$tmp\core\conpty" $coreDir
-        if ($had) { Write-Host "herdr-core (fork) $version copied in; it starts with Herdr's next restart." }
+        foreach ($f in Get-ChildItem -Recurse -File "$tmp\core\conpty") {
+            Remove-Aside (Join-Path "$coreDir\conpty" $f.FullName.Substring("$tmp\core\conpty".Length + 1))
+        }
+        # The folder's contents: copying it onto an existing conpty would nest it.
+        Copy-Item -Force "$tmp\core\herdr-core.exe" $coreDir
+        New-Item -ItemType Directory -Force "$coreDir\conpty" | Out-Null
+        Copy-Item -Recurse -Force "$tmp\core\conpty\*" "$coreDir\conpty"
+        if ($stopped) { Write-Host "herdr-core (fork) $version installed. Open Herdr to bring your terminals back." }
+        elseif ($had) { Write-Host "herdr-core (fork) $version copied in; it starts with Herdr's next restart." }
         else { Write-Host "herdr-core (fork) $version installed." }
     }
     # Its contents: copying the folder onto an existing one would nest it.
