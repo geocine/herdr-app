@@ -627,13 +627,14 @@ export default class Diff extends View {
           .child(this.fileHeader(t, sticky, true))))
         .child(Scrollbar.vertical(listId).absolute().inset_0())
         .when(this.more > 0, el => el.child(div().absolute().bottom(6).left(SIZE.pad).px(8).py(2).rounded(SIZE.radius).bg(t.popover).border_1().border_color(t.border)
-          .text_size(SIZE.small).text_color(t.muted).child(`${this.more} more untracked files not shown`))))
-      .when(max > 0, el => el.child(this.hbar(t, shift, max)))
+          .text_size(SIZE.small).text_color(t.muted).child(`${this.more} more untracked files not shown`)))
+        .when(max > 0, el => el.child(this.hbar(t, shift, max))))
       .when(this.menu === "fold", el => el.child(this.foldMenu(t)));
   }
 
   // ---- the horizontal bar: lines wider than the view scroll by this.shift, not a scroll area,
-  // so the bar is drawn here. Its own strip under the rows, so a press on it never lands on a row.
+  // so the bar is drawn here. It floats over the rows' bottom edge as the vertical one does (no
+  // strip of its own); a press on it stops there, so it never lands on a row.
 
   hbarThumb(max) {
     const track = Math.max(1, this.width - 8);
@@ -644,7 +645,7 @@ export default class Diff extends View {
   hbar(t, shift, max) {
     const { w, room } = this.hbarThumb(max), left = 4 + room * Math.min(1, shift / max);
     const on = Boolean(this.hdrag);
-    return div().id(`${this.uid}-hbar`).flex_none().h(10).w_full().relative().border_t(1).border_color(t.border)
+    return div().id(`${this.uid}-hbar`).absolute().bottom(0).left(0).h(10).w_full()
       // A press on the track: the thumb's middle jumps there, and drags from there.
       .on_mouse_down("left", (e, cx) => {
         cx.stop_propagation();

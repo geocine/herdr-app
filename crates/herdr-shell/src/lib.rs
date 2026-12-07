@@ -282,6 +282,15 @@ pub fn init(cx: &mut App) {
     // match master. Paragraph BiDi alignment (unicode_bidi::get_base_direction)
     // still derives from each paragraph's own text independently.
     gpui_base::LayoutDirection::Ltr.set_global(cx);
+    // HERDR FORK: every scrollbar (mods' lists, editors) gets a slim rounded thumb, as the
+    // terminals' and the diff's, not base's square 6/8 px one. Mode and motion stay as they were.
+    let bar = std::mem::take(&mut gpui_base::Theme::global_mut(cx).scrollbar);
+    gpui_base::Theme::global_mut(cx).scrollbar = bar.with_styles(
+        gpui_base::ScrollbarStyles::default()
+            .thumb(|s| s.width(gpui::px(5.)).radius(gpui::px(3.)))
+            .thumb_hover(|s| s.width(gpui::px(7.)).radius(gpui::px(4.)))
+            .thumb_active(|s| s.width(gpui::px(7.)).radius(gpui::px(4.))),
+    );
     style::init();
 }
 

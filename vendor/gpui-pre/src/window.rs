@@ -4363,14 +4363,17 @@ impl Window {
                 size: self.viewport_size(),
             };
 
-            if tooltip_bounds.right() > window_bounds.right() {
+            // HERDR FORK: a tooltip keeps a margin from the window's sides, so one near the right
+            // edge opens to the pointer's left instead of touching the edge.
+            let edge = px(8.);
+            if tooltip_bounds.right() > window_bounds.right() - edge {
                 let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
-                if new_x >= Pixels::ZERO {
+                if new_x >= edge {
                     tooltip_bounds.origin.x = new_x;
                 } else {
                     tooltip_bounds.origin.x = cmp::max(
                         Pixels::ZERO,
-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+                        window_bounds.right() - edge - tooltip_bounds.size.width,
                     );
                 }
             }
