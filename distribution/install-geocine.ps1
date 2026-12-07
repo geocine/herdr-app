@@ -139,10 +139,7 @@ try {
         $version = (& { $ErrorActionPreference = "Continue"; & $new --version 2>$null }) -replace "^hc ", ""
         if ($LASTEXITCODE -or -not $version) { $runs = $false }
     } catch { $runs = $false }
-    if (-not $runs) {
-        $version = "(version not checked)"
-        Write-Warning "Windows would not run herdr-core.exe from PowerShell (often an antivirus holding back a new unsigned program). Installing it anyway; if Herdr can't start its core, allow $coreDir\herdr-core.exe in your antivirus."
-    }
+    if (-not $runs) { $version = "(version not checked)" }
     New-Item -ItemType Directory -Force $coreDir | Out-Null
     $core = Join-Path $coreDir "herdr-core.exe"
     $hc = Join-Path $coreDir "hc.exe"
