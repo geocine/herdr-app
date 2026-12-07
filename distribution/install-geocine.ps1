@@ -75,6 +75,15 @@ function Add-ToPath($dir) {
     if (($env:Path -split ";") -notcontains $dir) { $env:Path += ";$dir" }
 }
 
+# Gets a file out of the way: deleted, or, while it runs (Windows can't delete a running exe),
+# renamed to `<name>.old-<time>`. Earlier ones go once nothing runs them any more.
+function Remove-Aside($file) {
+    Get-ChildItem "$file.old-*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path $file) {
+        try { Remove-Item -Force $file } catch { Rename-Item $file ("$(Split-Path -Leaf $file).old-" + (Get-Date -Format "yyyyMMddHHmmss")) }
+    }
+}
+
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "herdr-fork-install-$PID"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
@@ -102,27 +111,53 @@ try {
     & $tar -xf "$tmp\$coreFile" -C "$tmp\core"
     $new = "$tmp\core\herdr-core.exe"
     if ($LASTEXITCODE -or -not (Test-Path "$tmp\core\conpty\conpty.dll")) { Fail "the download holds no complete herdr-core" }
-    try { $version = (& $new --version) -replace "^hc ", "" }
-    catch { Fail "Windows would not run the downloaded herdr-core.exe ($($_.Exception.Message.Trim())). Antivirus often holds back a new unsigned program until it has scanned it: try again in a few minutes, or ask whoever manages this PC to allow it." }
-    if ($LASTEXITCODE) { Fail "the downloaded herdr-core does not run on this machine" }
+    # A quick run, not a requirement: the checksum already vouches for the file. Some PCs let a
+    # new unsigned program open from Explorer but not from PowerShell (an antivirus or EDR rule);
+    # there the install still goes on, as copying by hand would.
+    $runs = $true
+    try {
+        $version = (& { $ErrorActionPreference = "Continue"; & $new --version 2>$null }) -replace "^hc ", ""
+        if ($LASTEXITCODE -or -not $version) { $runs = $false }
+    } catch { $runs = $false }
+    if (-not $runs) {
+        $version = "(version not checked)"
+        Write-Warning "Windows would not run herdr-core.exe from PowerShell (often an antivirus holding back a new unsigned program). Installing it anyway; if Herdr can't start its core, allow $coreDir\herdr-core.exe in your antivirus."
+    }
     New-Item -ItemType Directory -Force $coreDir | Out-Null
     $core = Join-Path $coreDir "herdr-core.exe"
-    if (Test-Path $core) {
+    $hc = Join-Path $coreDir "hc.exe"
+    $swapped = $false
+    if ((Test-Path $core) -and $runs) {
         # Swapped the planned way, so its terminals keep running.
         # Refused when the core there is newer than the fork's: the fork needs rebuilding on it.
         # Continue: Windows PowerShell turns a program's stderr into errors.
-        $said = & { $ErrorActionPreference = "Continue"; & $core update --from $new 2>&1 | Out-String }
-        if ($LASTEXITCODE) { Fail "replacing $core with the fork's $version failed: $($said.Trim())" }
-        Write-Host "herdr-core updated to $version (fork)."
-    } else {
+        try {
+            $said = & { $ErrorActionPreference = "Continue"; & $core update --from $new 2>&1 | Out-String }
+            if ($LASTEXITCODE) { Fail "replacing $core with the fork's $version failed: $($said.Trim())" }
+            $swapped = $true
+            Write-Host "herdr-core updated to $version (fork)."
+        } catch [System.Management.Automation.ApplicationFailedException] {
+            Write-Warning "Windows would not run the installed core to swap it; replacing its file instead."
+        }
+    }
+    if (-not $swapped) {
+        # A running exe can be renamed but not overwritten: the old one steps aside and keeps
+        # running until Herdr restarts its core; it is cleaned up on the next install.
+        $had = Test-Path $core
+        foreach ($f in $core, $hc) { Remove-Aside $f }
         Copy-Item -Recurse -Force "$tmp\core\herdr-core.exe", "$tmp\core\conpty" $coreDir
-        Write-Host "herdr-core $version (fork) installed."
+        if ($had) { Write-Host "herdr-core (fork) $version copied in; it starts with Herdr's next restart." }
+        else { Write-Host "herdr-core (fork) $version installed." }
     }
     # Its contents: copying the folder onto an existing one would nest it.
     New-Item -ItemType Directory -Force "$coreDir\THIRD-PARTY-NOTICES" | Out-Null
     Copy-Item -Recurse -Force "$tmp\core\THIRD-PARTY-NOTICES\*" "$coreDir\THIRD-PARTY-NOTICES" -ErrorAction SilentlyContinue
-    $hc = Join-Path $coreDir "hc.exe"
-    if (-not (Test-Path $hc) -and ($test -or -not (Get-Command hc -ErrorAction SilentlyContinue))) {
+    # hc is the core under its short name: a hard link, made again whenever the core's file was
+    # replaced, by a copy or by `update --from` (a link to the old file would keep the old core).
+    # Skipped when another hc is first on PATH.
+    $ours = (Test-Path $hc) -or (Get-ChildItem "$hc.old-*" -ErrorAction SilentlyContinue)
+    if ($test -or $ours -or -not (Get-Command hc -ErrorAction SilentlyContinue)) {
+        Remove-Aside $hc
         New-Item -ItemType HardLink -Path $hc -Target $core | Out-Null
     }
 
