@@ -116,7 +116,7 @@ export default class SheetSide extends View {
       .when(searchRow, el => el.child(h_flex().flex_none().px(8).child(this.search(t, mac, width))))
       .child(this.heading(t, narrow ? "" : "Spaces").mt(1).mx(narrow ? 0 : 8)
         .when(narrow, el => el.justify_center().px(0))
-        .child(this.button(t, "sheet-new-space", "plus", "New space", () => run("space.new"))))
+        .child(this.button(t, "sheet-new-space", "plus", "Open a folder as a space", () => run("space.open"))))
       .child(v_flex().id("sheet-spaces").flex_1().min_h(0).px(narrow ? 0 : 8)
         .overflow_y_scrollbar().mode("hover").track_scroll(this.scroll)
         .on_size_change((_size, cx) => {

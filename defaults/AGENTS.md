@@ -170,7 +170,9 @@ the highlighted line shows where it will land.
   mapped; otherwise they stay as the core reported them. They belong to their
   parent's tab without a pane; the default sidebar shows them (in this fork,
   hovering one in `sheet-side` or `agents` shows an x that ends it with
-  `terminal.kill`),
+  `terminal.kill`; hovering any agent or helper there shows its terminal
+  address, which a click copies, as a hovered `sheet-pane` header does after its
+  folder and a hovered tab's tooltip; the Spaces + opens a folder with `space.open`),
   `terminal.peek` opens one, `terminal.keep` gives one a pane.
   When the shown space is on another machine, the peek's Keep button uses the
   nearest ancestor's space on the terminal's machine, or the first space there

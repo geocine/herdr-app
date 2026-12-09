@@ -200,11 +200,7 @@ export class AgentList {
       .when(a.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
       .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))
-      .on_hover((over, cx) => {
-        if (over) this.hovered = a.address;
-        else if (this.hovered === a.address) this.hovered = null;
-        cx.notify();
-      })
+      .on_hover((over, cx) => this.hover(a.address, over, cx))
       .on_click(() => run("pane.focus", { pane: a.pane }))
       .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
         .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
@@ -219,7 +215,7 @@ export class AgentList {
           .on_click(toggle).tooltip(folded ? "Show helpers" : "Hide helpers"))
         .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11))
         .when(folded, btn => btn.child(String(members.length)))))
-      .when(this.hovered === a.address, el => el.child(
+      .when(this.hovered === a.address, el => el.child(this.addr(t, a.address)).child(
         div().id(`pin-${a.address}`).p(2).rounded(4).flex_none().text_color(t.dim).cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip(a.pinned ? "Unpin" : "Pin to the top")
@@ -237,18 +233,40 @@ export class AgentList {
     return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
       .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
-      .on_hover((over, cx) => {
-        if (over) this.hovered = k.address;
-        else if (this.hovered === k.address) this.hovered = null;
-        cx.notify();
-      })
+      .on_hover((over, cx) => this.hover(k.address, over, cx))
       .children(lines.map(line => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
         .when(Boolean(line), el => el.border_l(1.5).border_color(t.input))
         .when(line === "└" || line === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
       .child(div().flex_1().min_w(0).truncate().text_color(k.address === shown ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
-      .when(this.hovered === k.address, el => el.child(this.kill(t, k.address)))
+      .when(this.hovered === k.address, el => el.child(this.addr(t, k.address)).child(this.kill(t, k.address)))
       .child(mark(t, status, byPriority));
+  }
+
+  // HERDR FORK: rows track the pointer; leaving one forgets its "copied".
+  hover(address, over, cx) {
+    if (over) this.hovered = address;
+    else if (this.hovered === address) this.hovered = null;
+    if (!over && this.copied === address) this.copied = null;
+    cx.notify();
+  }
+
+  // HERDR FORK: a hovered row shows its terminal's address (t54); a click copies it,
+  // to name that terminal to an agent or to hc.
+  addr(t, address) {
+    const copied = this.copied === address;
+    return div().id(`addr-${address}`).flex_none().px(4).h(17).rounded(4).flex().items_center()
+      .text_size(10.5).text_color(copied ? t.foreground : t.dim).cursor_pointer()
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(copied ? "Copied" : `Copy ${address}`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        cx.write_to_clipboard(address);
+        this.copied = address;
+        cx.notify();
+      })
+      .child(copied ? "copied" : address);
   }
 
   // HERDR FORK: a hovered helper's x ends it (and its own helpers).
